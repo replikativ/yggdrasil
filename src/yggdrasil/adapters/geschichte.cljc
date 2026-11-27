@@ -624,10 +624,15 @@
       (platform-async
        (if (:dry-run? opts)
          {:system-id system-name :dry-run? true}
-         (let [removed (await (execution/io-result (d/gc-storage conn epoch)
-                                                   execution/default-opts))]
+         ;; GC always returns an asynchronous result. On JVM the adapter
+         ;; returns a report directly, so resolve Datahike's promise first.
+         (let [result (d/gc-storage conn epoch)
+               removed #?(:clj @result
+                          :cljs (await (execution/io-result result execution/default-opts)))]
            {:system-id system-name
-            :reclaimed (if (counted? removed) (count removed) 0)})))))
+            :reclaimed (cond (number? removed) removed
+                             (counted? removed) (count removed)
+                             :else 0)})))))
 
   p/CheckpointOriginValidator
   (-validate-checkpoint-origin [this descriptor opts]

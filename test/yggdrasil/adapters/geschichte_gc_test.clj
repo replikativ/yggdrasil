@@ -21,10 +21,12 @@
 
    File-backed (GC reclaims store keys), so this stays JVM-only."
   (:require [clojure.java.io :as io]
+            [clojure.set :as set]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [geschichte.bytes :as gbytes]
             [geschichte.repo :as repo]
+            [konserve.core :as k]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as p]))
 
@@ -50,6 +52,52 @@
   (repo/write! conn "a.txt" (gbytes/utf8 "hello"))
   (repo/stage-all! conn)
   (repo/commit! conn {:message "one" :author "t"}))
+
+(defn- await-test [result]
+  (let [value (deref result 30000 ::timeout)]
+    (when (= ::timeout value)
+      (throw (ex-info "Geschichte GC did not finish before the test deadline" {})))
+    value))
+
+(deftest reports-the-keys-actually-reclaimed
+  (with-repo
+    (fn [conn]
+      (commit-one! conn)
+      (let [store (:store @conn)
+            keys-in-store #(into #{} (map :key) (k/keys store {:sync? true}))
+            orphans #{::orphan-one ::orphan-two}
+            sys (gy/create conn {:system-name "test-repo"})
+            gc-storage d/gc-storage
+            native-result (atom nil)
+            sweep! (fn []
+                     (let [report (await-test (future (p/gc-sweep! sys nil {})))]
+                       (await-test @native-result)
+                       report))]
+        ;; Start with an already swept store. Explicit zero grace keeps this
+        ;; independent of clock timing and the shared writer's age floor.
+        (await-test (gc-storage conn (java.util.Date. 0) {:min-age-ms 0}))
+        (doseq [key orphans]
+          (k/assoc store key :orphan {:sync? true}))
+        (let [before (keys-in-store)]
+          (is (set/subset? orphans before))
+          (with-redefs [d/gc-storage (fn [conn cutoff]
+                                      (let [result (gc-storage conn cutoff {:min-age-ms 0})]
+                                        (reset! native-result result)
+                                        result))]
+            (let [report (sweep!)
+                  after (keys-in-store)
+                  removed (set/difference before after)]
+              (is (= orphans removed))
+              (is (= {:system-id "test-repo" :reclaimed (count removed)} report))
+              (is (= 0 (:reclaimed (sweep!))))
+              (is (= after (keys-in-store)))))
+          (is (some? (repo/tree conn :head))))))))
+
+(deftest reports-a-native-key-count
+  (let [result (doto (promise) (deliver 3))]
+    (with-redefs [d/gc-storage (fn [_ _] result)]
+      (is (= {:system-id "test-repo" :reclaimed 3}
+             (p/gc-sweep! (gy/create nil {:system-name "test-repo"}) nil {}))))))
 
 (deftest geschichte-system-participates-in-gc
   (with-repo
