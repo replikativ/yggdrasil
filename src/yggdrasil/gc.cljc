@@ -98,6 +98,19 @@
 ;; GC execution
 ;; ============================================================
 
+(defn- adapter-sweep [system snapshot-ids opts]
+  (fn [complete _]
+    ;; Both callbacks complete the coordinator's per-system attempt. Processing
+    ;; either outcome through the success continuation resumes its sweep loop
+    ;; even when a native error arrives outside the CPS trampoline.
+    (let [failed #(complete {:error %})]
+      (try
+        ((ca/->cps (p/gc-sweep! system snapshot-ids opts))
+         (fn [_] (complete {}))
+         failed)
+        (catch #?(:clj Throwable :cljs :default) e
+          (failed e))))))
+
 (defn gc-sweep!
   "Perform coordinated garbage collection.
 
@@ -135,13 +148,16 @@
               (when-let [[system-id entries] (first remaining)]
                 (when-let [sys (first (filter #(= (p/system-id %) system-id) systems))]
                   (when (satisfies? p/GarbageCollectable sys)
-                    (try
-                      (await (ca/->cps (p/gc-sweep! sys (set (map :snapshot-id entries)) opts)))
-                      (doseq [entry entries]
-                        (reg/deregister! registry entry))
-                      (swap! swept into entries)
-                      (catch #?(:clj Throwable :cljs :default) e
-                        (swap! errors assoc system-id e)))))
+                    (let [ids (set (map :snapshot-id entries))
+                          result (await (adapter-sweep sys ids opts))]
+                      (if (contains? result :error)
+                        (swap! errors assoc system-id (:error result))
+                        (try
+                          (doseq [entry entries]
+                            (reg/deregister! registry entry))
+                          (swap! swept into entries)
+                          (catch #?(:clj Throwable :cljs :default) e
+                            (swap! errors assoc system-id e)))))))
                 (recur (next remaining))))
             ;; Flush registry changes
             (reg/flush! registry)
