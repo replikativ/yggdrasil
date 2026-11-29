@@ -22,6 +22,7 @@
   (:require [hasch.core :as hasch]
             [yggdrasil.types :as t]
             [yggdrasil.storage :as store]
+            [yggdrasil.convergent.durable :as durable]
             [yggdrasil.convergent.twopset :as d2p])
   #?(:clj (:import [org.fressian.handlers WriteHandler ReadHandler]
                    [yggdrasil.types RegistryEntry])))
@@ -81,7 +82,7 @@
 ;; like a datahike conn) — the CRDT it holds carries no internal mutable state.
 ;; The external API (register!/deregister!/flush!/queries) is unchanged, so
 ;; callers (workspace/gc) are unaffected by the value-semantic conversion.
-(defrecord Registry [tpset-atom kv-store store-config])
+(defrecord Registry [tpset-atom kv-store store-config sweeps pins])
 
 (defn registry-system
   "A SNAPSHOT of the underlying durable 2P-Set value — a first-class conflict-free
@@ -97,8 +98,19 @@
   [entry]
   [(:system-id entry) (:branch-name entry) (:snapshot-id entry)])
 
-(defn- raw-live-entries [^Registry registry]
+(defn live-observations
+  "Raw live observations, including independent registrations of one identity."
+  [^Registry registry]
   (d2p/elements @(:tpset-atom registry)))
+
+(defn gc-observations
+  "Read one registry version. Tombstones name snapshots explicitly released
+   before GC, including ones whose physical deletion may have been deferred."
+  [registry]
+  (let [state (registry-system registry)
+        removed (durable/set->clj (:removals state) {:sync? true})]
+    {:live (remove removed (durable/set->clj (:adds state) {:sync? true}))
+     :removed removed}))
 
 (defn- earlier-entry
   "Choose one deterministic public projection for duplicate observations."
@@ -113,63 +125,116 @@
                      (str (hasch/uuid (store/entry->map b))))) a
       :else b)))
 
-(defn- live-entries [^Registry registry]
+(defn project-entries
+  "One public entry per stable identity, using the earliest observation."
+  [observations]
   ;; Deduplicate inside the registry lens, not in downstream consumers. This
   ;; remains true after two independently observed registries are joined.
   (vals (reduce (fn [by-id entry]
                   (update by-id (entry-identity entry)
                           #(if % (earlier-entry % entry) entry)))
                 {}
-                (raw-live-entries registry))))
+                observations)))
+
+(defn- live-entries [registry]
+  (project-entries (live-observations registry)))
 
 ;; ============================================================
 ;; CRUD
 ;; ============================================================
 
+(defn- admitted [registry entries f]
+  (locking (:sweeps registry)
+    (when (::storage @(:sweeps registry))
+      (throw (ex-info "Registry storage reclamation in progress" {:type ::sweep-in-progress})))
+    (doseq [{:keys [system-id snapshot-id]} entries]
+      (when-let [retained (get @(:sweeps registry) system-id)]
+        (when-not (contains? retained snapshot-id)
+          (throw (ex-info "Snapshot was not marked by the active sweep"
+                          {:type ::sweep-in-progress :system-id system-id :snapshot-id snapshot-id})))))
+    (f)))
+
+(defn pin! [registry ref-key entry]
+  (admitted registry [entry]
+            (fn []
+              (swap! (:tpset-atom registry) #(d2p/conj % entry))
+              (swap! (:pins registry) assoc ref-key [(:system-id entry) (:snapshot-id entry)]))))
+
+(defn unpin! [registry ref-key]
+  (locking (:sweeps registry)
+    (swap! (:pins registry) dissoc ref-key)))
+
+(defn begin-sweep!
+  "Freeze candidate membership against pin acquisition. Re-read entries under
+   the same admission lock as register! so observations since planning win."
+  [registry system-id planned roots]
+  (locking (:sweeps registry)
+    (when (or (::storage @(:sweeps registry)) (contains? @(:sweeps registry) system-id))
+      (throw (ex-info "Concurrent sweep" {:type ::sweep-in-progress :system-id system-id})))
+    (let [roots (into (set roots) (for [[sid id] (vals @(:pins registry)) :when (= sid system-id)] id))
+          live (filter #(= system-id (:system-id %)) (live-observations registry))
+          retained (into (set roots) (map :snapshot-id) (remove planned live))
+          targets (into #{} (comp (map :snapshot-id) (remove retained)) planned)
+          candidates (filter #(contains? targets (:snapshot-id %)) live)]
+      (swap! (:sweeps registry) assoc system-id retained)
+      {:retained retained :targets targets :entries (project-entries candidates)})))
+
+(defn end-sweep! [registry system-id]
+  (locking (:sweeps registry)
+    (swap! (:sweeps registry) dissoc system-id)))
+
 (defn register!
   "Add a RegistryEntry (idempotent — content-addressed)."
   [^Registry registry entry]
-  (swap! (:tpset-atom registry) #(d2p/conj % entry))
+  (admitted registry [entry] (fn [] (swap! (:tpset-atom registry) #(d2p/conj % entry))))
   registry)
 
 (defn register-once!
   "Atomically register ENTRY unless its stable event identity already exists.
    Returns true exactly when this call added the identity."
   [^Registry registry entry]
-  (let [added? (volatile! false)
-        identity (entry-identity entry)]
-    (swap! (:tpset-atom registry)
-           (fn [state]
-             (if (some #(= identity (entry-identity %)) (d2p/elements state))
-               state
-               (do (vreset! added? true)
-                   (d2p/conj state entry)))))
-    @added?))
+  (admitted registry [entry]
+            (fn []
+              (let [identity (entry-identity entry)
+                    [before after]
+                    (swap-vals! (:tpset-atom registry)
+                                (fn [state]
+                                  (if (some #(= identity (entry-identity %)) (d2p/elements state))
+                                    state
+                                    (d2p/conj state entry))))]
+                (not (identical? before after))))))
 
 (defn register-batch!
   "Register multiple entries at once."
   [^Registry registry entries]
-  (swap! (:tpset-atom registry) #(d2p/into % entries))
+  (admitted registry entries (fn [] (swap! (:tpset-atom registry) #(d2p/into % entries))))
+  registry)
+
+(defn deregister-batch!
+  "Tombstone all observations of these identities in one registry update."
+  [registry entries]
+  (when (seq entries)
+    (let [identities (into #{} (map entry-identity) entries)]
+      (admitted registry []
+                (fn []
+                  (swap! (:tpset-atom registry)
+                         (fn [state]
+                           (let [observed (filter #(contains? identities (entry-identity %))
+                                                  (d2p/elements state))]
+                             (d2p/flush! (reduce #(d2p/disj %1 %2 {:sync? true :flush? false})
+                                                 state observed)))))))))
   registry)
 
 (defn deregister!
   "Convergent observed-remove: tombstone the entry (permanent per content)."
-  [^Registry registry entry]
-  ;; Tombstone every locally observed representation of the same stable event,
-  ;; otherwise a hidden duplicate could reappear after removing the projection.
-  (let [identity (entry-identity entry)]
-    (swap! (:tpset-atom registry)
-           (fn [state]
-             (reduce d2p/disj state
-                     (filter #(= identity (entry-identity %))
-                             (d2p/elements state))))))
-  registry)
+  [registry entry]
+  (deregister-batch! registry [entry]))
 
 (defn flush!
   "Persist the 2P-Set (both halves + the :crdt/roots cell + freed) and adopt the
    flushed (dirty-cleared) value back into the conn."
   [^Registry registry]
-  (swap! (:tpset-atom registry) d2p/flush!)
+  (admitted registry [] #(swap! (:tpset-atom registry) d2p/flush!))
   registry)
 
 ;; ============================================================
@@ -275,15 +340,31 @@
                              :element-read-handlers  #?(:clj element-read-handlers  :cljs nil)
                              :element-write-handlers #?(:clj element-write-handlers :cljs nil)}
                             {:sync? true})]
-     (->Registry (atom tpset) (:kv-store tpset) store-config))))
+     (->Registry (atom tpset) (:kv-store tpset) store-config (atom {}) (atom {})))))
 
 (defn gc!
   "Reclaim PSS B-tree nodes superseded by prior flushes (mark-and-sweep over the
    underlying 2P-Set). Tombstoned (deregistered) entries remain — they're live
    2P-Set members; this reclaims the old index-tree versions. Returns the set of
    deleted node keys."
-  ([^Registry registry] (d2p/gc! @(:tpset-atom registry)))
-  ([^Registry registry opts] (d2p/gc! @(:tpset-atom registry) (t/async-gc-opts "registry/gc!" opts))))
+  ([registry] (gc! registry {}))
+  ([registry opts]
+   (let [opts (t/async-gc-opts "registry/gc!" opts)]
+     (fn [ok fail]
+       (let [sweeps (:sweeps registry)
+             state (locking sweeps
+                     (when (empty? @sweeps)
+                       (swap! sweeps assoc ::storage true)
+                       @(:tpset-atom registry)))]
+         (if state
+           (let [finish (fn [callback value]
+                          (end-sweep! registry ::storage)
+                          (callback value))]
+             (try
+               ((d2p/gc! state opts) #(finish ok %) #(finish fail %))
+               (catch #?(:clj Throwable :cljs :default) e
+                 (finish fail e))))
+           (ok #{})))))))
 
 (defn close!
   "Flush and close the registry."

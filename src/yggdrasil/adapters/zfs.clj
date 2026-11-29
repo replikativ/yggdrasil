@@ -372,13 +372,13 @@
          set))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _opts]
-    ;; Destroy specific ZFS snapshots by name
-    (doseq [snap-id snapshot-ids]
-      (try
-        (zfs "destroy" (str snap-id))
-        (catch Exception _)))
-    this))
+  (gc-sweep! [this retain-ids opts]
+    (let [targets (t/gc-targets retain-ids (p/gc-roots this) opts)]
+      {:deleted-snapshot-ids
+       (into #{} (for [branch (list-child-datasets base-pool prefix)
+                       id (dataset-snapshots (str base-pool "/" prefix "/" branch))
+                       :when (contains? targets id)]
+                   (do (zfs "destroy" id) id)))})))
 
 (def ^:dynamic *mount-base*
   "Base directory for ZFS mount points. Datasets are mounted under

@@ -80,6 +80,26 @@
   (testing "git adapter passes yggdrasil compliance suite"
     (compliance/run-compliance-tests (make-fixture))))
 
+(deftest detached-snapshot-retention
+  (let [{:keys [create-system close!]} (make-fixture)
+        sys (create-system)
+        dir (:repo-path sys)]
+    (try
+      (git-cmd dir "commit" "--allow-empty" "-m" "head")
+      (let [tree (git-cmd dir "rev-parse" "HEAD^{tree}")
+            detached #(git-cmd dir "commit-tree" tree "-m" %)
+            held (detached "held")
+            released (detached "released")
+            opts {:grace-period-ms 0 :candidate-ids #{held released}}
+            exists? #(zero? (:exit (clojure.java.shell/sh "git" "-C" dir "cat-file" "-e" %)))]
+        (is (thrown? clojure.lang.ExceptionInfo (p/gc-sweep! sys #{"missing-root"} opts)))
+        (is (every? exists? [held released]))
+        (is (= #{released} (:deleted-snapshot-ids (p/gc-sweep! sys #{held} opts))))
+        (is (exists? held))
+        (is (not (exists? released)))
+        (is (empty? (:deleted-snapshot-ids (p/gc-sweep! sys #{held} opts)))))
+      (finally (close! sys)))))
+
 ;; ============================================================
 ;; Individual test groups (for targeted debugging)
 ;; ============================================================
