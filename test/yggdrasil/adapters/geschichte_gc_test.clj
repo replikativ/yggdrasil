@@ -86,7 +86,7 @@
         (let [before (keys-in-store)]
           (is (set/subset? orphans before))
           (with-redefs [d/gc-storage (fn [conn cutoff]
-                                      (gc-storage conn cutoff {:min-age-ms 0}))]
+                                       (gc-storage conn cutoff {:min-age-ms 0}))]
             (let [report (sweep!)
                   after (keys-in-store)
                   removed (set/difference before after)]
@@ -117,7 +117,7 @@
             (is (seq roots) "a repo with a commit and a ref has at least one root")))
 
         (testing "an epoch sweep is safe and leaves the repository readable"
-          (let [r (await-report (p/gc-sweep! sys nil {}))]
+          (let [r (await-report (p/gc-sweep! sys #{(p/snapshot-id sys)} {}))]
             (is (= "test-repo" (:system-id r)))
             (is (number? (:reclaimed r))))
           (is (some? (repo/head-commit conn)))

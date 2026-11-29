@@ -71,6 +71,27 @@
         (#?(:clj java.util.Date. :cljs js/Date.) (- (now-ms) (long g))))
       (#?(:clj java.util.Date. :cljs js/Date.) 0)))
 
+(defn deleted-snapshot-ids
+  "Durable CRDT reports contain storage UUIDs. Native reports name snapshots."
+  [report]
+  (if (set? report)
+    (into #{} (map str) report)
+    (:deleted-snapshot-ids report)))
+
+(defn gc-targets
+  "Bound explicit snapshot removal to eligible IDs outside all known roots."
+  [retain-ids native-roots opts]
+  (if (:dry-run? opts)
+    #{}
+    (into #{} (remove (into (set native-roots) retain-ids)) (:candidate-ids opts))))
+
+(defn check-native-gc-roots!
+  "Refuse a native sweep if its collector cannot mark an external snapshot."
+  [retain-ids native-roots]
+  (when-let [unprotected (seq (remove (set native-roots) retain-ids))]
+    (throw (ex-info "Native GC cannot retain these external snapshots"
+                    {:type ::unsupported-gc-roots :snapshot-ids (set unprotected)}))))
+
 (defn async-gc-opts
   "Coerce caller opts for an ASYNC-ONLY gc op into async mode. GC's underlying sweep —
    `konserve.gc/sweep!` (a bare superv channel) or datahike's `gc-storage` promise — has

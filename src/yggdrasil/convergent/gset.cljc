@@ -169,7 +169,7 @@
     (async+sync (:sync? c/default-opts) (async #{(await (p/snapshot-id this))})))
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
   (gc-sweep! [this snapshot-ids gc-opts]
-    (let [gc-opts (merge c/default-opts (t/async-gc-opts "gset/gc-sweep!" gc-opts))]
+    (let [gc-opts (merge c/default-opts (d/sweep-window (t/async-gc-opts "gset/gc-sweep!" gc-opts)))]
       (async+sync (:sync? gc-opts)
                   (async
                    (await (flush! this gc-opts))
@@ -177,14 +177,17 @@
                    ;; nodes) — enumerate the registry, collect each head's roots, and spare
                    ;; the registry + head cells. `snapshot-ids` are held-snapshot roots
                    ;; (stringified UUIDs → parse for the reachability walk).
-                   (let [branches (await (d/load-branches kv-store config gc-opts))
+                   (let [held (await (d/retained-crdt-mark kv-store snapshot-ids false gc-opts))
+                         branches (await (d/load-branches kv-store config gc-opts))
                          ;; ONE pass: the reachable seed (live head roots) + each branch's TIP.
-                         {:keys [roots tips]}
-                         (loop [bs (seq branches) roots [] tips []]
-                           (if bs
-                             (let [h (await (d/load-head kv-store (first bs) config gc-opts))]
-                               (recur (next bs) (into roots (d/head-roots h)) (clojure.core/conj tips (:commit h))))
-                             {:roots roots :tips tips}))
+                         {:keys [roots tips handles]}
+                         (loop [bs (seq branches) roots [] tips [] handles #{}]
+                           (if-let [branch (first bs)]
+                             (let [h (await (d/load-head kv-store branch config gc-opts))
+                                   addr (await (d/head-address (:root h) storage comparator gc-opts))]
+                               (recur (next bs) (into roots (d/head-roots h))
+                                      (clojure.core/conj tips (:commit h)) (clojure.core/conj handles addr)))
+                             {:roots roots :tips tips :handles handles}))
                          ;; datahike-style retention: keep historical commit root trees WITHIN
                          ;; the window (epoch cutoff ⇒ keep them all → reclaim nothing).
                          commit-roots (await (d/commit-reachable-roots kv-store storage tips
@@ -194,8 +197,8 @@
                          commit-keys  (await (d/commit-reachable-keys kv-store tips gc-opts))]
                      (await (d/gc! kv-store roots config
                                    (merge gc-opts
-                                          {:retain-roots (into (mapv #(parse-uuid (str %)) snapshot-ids) commit-roots)
-                                           :retain-keys  commit-keys
+                                          {:retain-roots (into (:roots held) commit-roots)
+                                           :retain-keys  (into (into handles (:keys held)) commit-keys)
                                            :spare-keys   (d/head-cell-keys config branches)}))))))))
 
   p/Overlayable

@@ -591,22 +591,9 @@
             refs)))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _opts]
-    ;; Iceberg snapshot expiration via REST API
-    ;; Remove snapshots by ID through table update
-    (try
-      (let [table-meta (load-table-metadata namespace table)
-            snapshots (get-snapshots table-meta)
-            to-remove (set snapshot-ids)
-            remaining (remove #(to-remove (str (:snapshot-id %))) snapshots)]
-        ;; Only attempt removal if there are snapshots to remove
-        (when (< (count remaining) (count snapshots))
-          ;; Use set-current-snapshot-ref to oldest remaining if needed
-          ;; Note: Iceberg REST API doesn't support direct snapshot deletion
-          ;; in all implementations. This is best-effort.
-          nil))
-      (catch Exception _))
-    this)
+  (gc-sweep! [_ _retain-ids _opts]
+    ;; Snapshot expiration is managed by the table service.
+    {:deleted-snapshot-ids #{}})
 
   p/Watchable
   (watch! [this callback] (p/watch! this callback {}))
