@@ -195,6 +195,42 @@
 
            (reg/close! r))))
 
+     (deftest coordinator-waits-for-adapter
+       (doseq [fail? [false true]]
+         (testing (if fail? "asynchronous rejection" "asynchronous success")
+           (let [registry (reg/create-registry)
+                 sid "delayed"
+                 entry (make-entry "obsolete" sid "main" 0)
+                 callbacks (promise)
+                 completed (promise)
+                 failure (ex-info "native GC failed" {:system sid})
+                 system (reify
+                          p/SystemIdentity
+                          (system-id [_] sid)
+                          (system-type [_] :mock)
+                          (capabilities [_] nil)
+                          p/GarbageCollectable
+                          (gc-roots [_] #{})
+                          (gc-sweep! [this ids] (p/gc-sweep! this ids {}))
+                          (gc-sweep! [_ ids _]
+                            (fn [ok reject]
+                              (deliver callbacks {:ids ids :ok ok :reject reject}))))]
+             (try
+               (reg/register! registry entry)
+               ((gc/gc-sweep! registry [system])
+                #(deliver completed %) #(deliver completed %))
+               (let [{:keys [ids ok reject]} (deref callbacks 3000 {})]
+                 (is (= #{"obsolete"} ids) "The coordinator starts the adapter CPS")
+                 (is (seq (reg/snapshot-refs registry "obsolete")))
+                 (is (not (realized? completed)))
+                 (when ok
+                   (if fail? (reject failure) (ok {:reclaimed 1})))
+                 (let [report (deref completed 3000 ::timeout)]
+                   (is (= (if fail? [] [entry]) (:swept report)))
+                   (is (= (if fail? {sid failure} {}) (:errors report)))
+                   (is (= fail? (boolean (seq (reg/snapshot-refs registry "obsolete")))))))
+               (finally (reg/close! registry)))))))
+
      (deftest test-gc-sweep-dry-run
        (testing "dry-run reports candidates without deleting"
          (let [r (reg/create-registry)

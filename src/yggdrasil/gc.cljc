@@ -18,7 +18,8 @@
    Git runs git gc, etc.) but coordinates externally via the registry
    to prevent cross-system reference breakage."
   (:refer-clojure :exclude [await])
-  (:require [yggdrasil.protocols :as p]
+  (:require [is.simm.partial-cps.core-async :as ca]
+            [yggdrasil.protocols :as p]
             [yggdrasil.registry :as reg]
             [yggdrasil.types :as t]
             #?(:clj  [is.simm.partial-cps.async :refer [async await]]
@@ -130,24 +131,18 @@
           (let [by-system (group-by :system-id candidates)
                 swept (atom [])
                 errors (atom {})]
-            ;; For each system, delegate deletion then deregister
-            (doseq [[system-id entries] by-system]
-              (let [sys (first (filter #(= (p/system-id %) system-id) systems))]
-                (if (and sys (satisfies? p/GarbageCollectable sys))
-                  (let [snap-ids (set (map :snapshot-id entries))]
+            (loop [remaining (seq by-system)]
+              (when-let [[system-id entries] (first remaining)]
+                (when-let [sys (first (filter #(= (p/system-id %) system-id) systems))]
+                  (when (satisfies? p/GarbageCollectable sys)
                     (try
-                      ;; Step 1: adapter deletes native snapshots (forward opts so
-                      ;; per-adapter retention/grace/dry-run reach the leaf)
-                      (p/gc-sweep! sys snap-ids opts)
-                      ;; Step 2: only deregister after adapter confirms success
+                      (await (ca/->cps (p/gc-sweep! sys (set (map :snapshot-id entries)) opts)))
                       (doseq [entry entries]
                         (reg/deregister! registry entry))
                       (swap! swept into entries)
-                      (catch #?(:clj Exception :cljs :default) e
-                        ;; Conservative: skip on failure — entries stay in registry
-                        (swap! errors assoc system-id e))))
-                  ;; System not GarbageCollectable — skip
-                  nil)))
+                      (catch #?(:clj Throwable :cljs :default) e
+                        (swap! errors assoc system-id e)))))
+                (recur (next remaining))))
             ;; Flush registry changes
             (reg/flush! registry)
             ;; Reclaim superseded PSS B-tree nodes from the registry's own storage
@@ -200,8 +195,11 @@
      :grace-period-ms <ms>           — git: prune horizon (default git's 2 weeks)
      :dry-run?                       — report without deleting
 
-   Returns the adapter's reclamation report; a composite returns {system-id → report}.
+   Returns a CPS computation yielding the adapter's reclamation report. A
+   composite reports {system-id → report}.
    (Per-snapshot adapters that need the candidate set must use gc-sweep! with a
    registry instead.)"
   ([system] (gc-system! system {}))
-  ([system opts] (p/gc-sweep! system nil (t/async-gc-opts "gc/gc-system!" opts))))
+  ([system opts]
+   (let [opts (t/async-gc-opts "gc/gc-system!" opts)]
+     (async (await (ca/->cps (p/gc-sweep! system nil opts)))))))

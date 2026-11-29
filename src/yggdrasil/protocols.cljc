@@ -298,14 +298,15 @@
     "Reclaim storage. `snapshot-ids` are candidate snapshots to delete (computed by
      the coordinator); storage-GC adapters that compute their own reachability
      (datahike, git) IGNORE it and reclaim everything unreachable from their branch
-     heads instead. Returns an adapter-specific reclamation REPORT (not the system),
-     e.g. {:system-id … :reclaimed n} — a composite returns {system-id → report}.
+     heads instead. A sweep returns or asynchronously resolves to an adapter-specific
+     report, e.g. {:system-id … :reclaimed n}. A composite reports {system-id → report}.
+     Asynchronous implementations return a partial-CPS computation. The public
+     coordinated and single-system GC entry points always return CPS.
      opts (all optional, adapter-specific):
        :remove-before <java.util.Date> — datahike: also collapse snapshots before it
                                          (default epoch = keep all history)
        :grace-period-ms <ms>           — git: prune horizon (default git's 2 weeks)
-       :dry-run?                       — report without deleting
-       :sync?                          — when false, returns channel/promise"))
+       :dry-run?                       — report without deleting"))
 
 ;; ============================================================
 ;; Addressable (filesystem-backed systems)

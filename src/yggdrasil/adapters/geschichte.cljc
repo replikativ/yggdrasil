@@ -26,11 +26,14 @@
             [geschichte.query :as query]
             [geschichte.repo :as repo]
             [geschichte.workspace :as workspace]
-            [is.simm.partial-cps.async :refer [await]]
+            #?(:clj [is.simm.partial-cps.async :refer [async await]]
+               :cljs [is.simm.partial-cps.async :refer [await]])
+            [is.simm.partial-cps.core-async :as ca]
             [yggdrasil.protocols :as p]
             [yggdrasil.adapters.datahike-cleanup :as cleanup]
             [yggdrasil.types :as t])
-  #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]))
+  #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]
+                            [is.simm.partial-cps.async :refer [async]]))
   #?(:clj (:require [geschichte.macros :refer [platform-async]])))
 
 (defn- branch-ref [name]
@@ -621,14 +624,10 @@
                         {:type :geschichte/unsafe-gc-cutoff
                          :remove-before rb
                          :system system-name})))
-      (platform-async
+      (async
        (if (:dry-run? opts)
          {:system-id system-name :dry-run? true}
-         ;; GC always returns an asynchronous result. On JVM the adapter
-         ;; returns a report directly, so resolve Datahike's promise first.
-         (let [result (d/gc-storage conn epoch)
-               removed #?(:clj @result
-                          :cljs (await (execution/io-result result execution/default-opts)))]
+         (let [removed (await (ca/chan->cps (d/gc-storage conn epoch)))]
            {:system-id system-name
             :reclaimed (cond (number? removed) removed
                              (counted? removed) (count removed)

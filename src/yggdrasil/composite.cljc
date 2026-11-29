@@ -55,6 +55,7 @@
             [clojure.set :as set]
             [clojure.string :as str]
             [hasch.core :as hasch]
+            [is.simm.partial-cps.core-async :as ca]
             #?(:clj  [is.simm.partial-cps.async :refer [async await]]
                :cljs [is.simm.partial-cps.async :refer [await]])
             #?(:clj [yggdrasil.macros :refer [async+sync]]))
@@ -588,7 +589,7 @@
                      (loop [ss (seq systems) acc {}]
                        (if ss
                          (let [[sid sys] (first ss)]
-                           (recur (next ss) (assoc acc sid (await (p/gc-sweep! sys snapshot-ids gopts)))))
+                           (recur (next ss) (assoc acc sid (await (ca/->cps (p/gc-sweep! sys snapshot-ids gopts))))))
                          acc)))))))
 
   p/Overlayable
