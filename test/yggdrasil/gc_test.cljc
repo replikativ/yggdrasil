@@ -84,10 +84,10 @@
   p/GarbageCollectable
   (gc-roots [_] (if (last snapshots) #{(last snapshots)} #{}))
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _]
-    (when swept-atom
-      (swap! swept-atom into snapshot-ids))
-    this))
+  (gc-sweep! [this retain-ids opts]
+    (let [targets (t/gc-targets retain-ids (p/gc-roots this) opts)]
+      (when swept-atom (swap! swept-atom into targets))
+      {:deleted-snapshot-ids targets})))
 
 (defn- make-mock-system
   [id branch snapshots]
@@ -210,7 +210,7 @@
                           (system-type [_] :mock)
                           (capabilities [_] nil)
                           p/GarbageCollectable
-                          (gc-roots [_] #{})
+                          (gc-roots [_] #{"live"})
                           (gc-sweep! [this ids] (p/gc-sweep! this ids {}))
                           (gc-sweep! [_ ids _]
                             (fn [ok reject]
@@ -220,11 +220,15 @@
                ((gc/gc-sweep! registry [system])
                 #(deliver completed %) #(deliver completed %))
                (let [{:keys [ids ok reject]} (deref callbacks 3000 {})]
-                 (is (= #{"obsolete"} ids) "The coordinator starts the adapter CPS")
+                 (is (= #{"live"} ids) "The coordinator starts the adapter CPS")
+                 (reg/register! registry (make-entry "live" sid "during-gc" 0))
+                 (is (seq (reg/snapshot-refs registry "live")))
+                 (is (thrown? clojure.lang.ExceptionInfo
+                              (reg/register! registry (make-entry "obsolete" sid "new-pin" 0))))
                  (is (seq (reg/snapshot-refs registry "obsolete")))
                  (is (not (realized? completed)))
                  (when ok
-                   (if fail? (reject failure) (ok {:reclaimed 1})))
+                   (if fail? (reject failure) (ok {:deleted-snapshot-ids #{"obsolete"}})))
                  (let [report (deref completed 3000 ::timeout)]
                    (is (= (if fail? [] [entry]) (:swept report)))
                    (is (= (if fail? {sid failure} {}) (:errors report)))
@@ -372,35 +376,20 @@
                                          (+ old-time 1000))]
                  (reg/register-batch! r [e-main e-feat1 e-feat2])
 
-            ;; 6. Run the GC coordinator. grace 0 ⇒ expire reflog + prune "now" so
-            ;; the just-unreachable feature objects are reclaimed immediately (the
-            ;; conservative default keeps git's 2-week grace, retaining fresh objects).
-                 (let [result (<gc (gc/gc-sweep! r [sys] {:grace-period-ms 0}))]
-              ;; Feature entries should be swept from registry
-                   (is (= 2 (count (:swept result)))
-                       "Two feature entries should be swept")
-                   (is (empty? (:errors result))
-                       "No errors during GC")
-
-              ;; Main entry should survive
-                   (is (seq (reg/snapshot-refs r main-sha))
-                       "Main entry should remain in registry")
-
-              ;; Feature entries should be gone from registry
-                   (is (nil? (reg/snapshot-refs r feature-sha1))
-                       "Feature commit 1 should be removed from registry")
-                   (is (nil? (reg/snapshot-refs r feature-sha2))
-                       "Feature commit 2 should be removed from registry"))
-
-            ;; 7. Verify git objects are actually gone
-                 (is (not (git-object-exists? path feature-sha1))
-                     "Feature commit 1 object should be reclaimed from git")
-                 (is (not (git-object-exists? path feature-sha2))
-                     "Feature commit 2 object should be reclaimed from git")
-
-            ;; 8. Main commit should still exist
-                 (is (git-object-exists? path main-sha)
-                     "Main commit should survive GC")
+                 (reg/pin! r :reader e-feat1)
+                 (let [first-pass (<gc (gc/gc-sweep! r [sys] {:grace-period-ms 0}))]
+                   (is (empty? (:errors first-pass)))
+                   (is (= [feature-sha2] (mapv :snapshot-id (:swept first-pass))))
+                   (is (git-object-exists? path feature-sha1))
+                   (is (not (git-object-exists? path feature-sha2)))
+                   (is (seq (reg/snapshot-refs r feature-sha1))))
+                 (reg/unpin! r :reader)
+                 (let [second-pass (<gc (gc/gc-sweep! r [sys] {:grace-period-ms 0}))]
+                   (is (empty? (:errors second-pass)))
+                   (is (= [feature-sha1] (mapv :snapshot-id (:swept second-pass))))
+                   (is (not (git-object-exists? path feature-sha1)))
+                   (is (git-object-exists? path main-sha))
+                   (is (= [e-main] (reg/all-entries r))))
 
                  (reg/close! r)))
              (finally
@@ -434,7 +423,7 @@
                b (->OptsRecorderSystem "b" (atom nil))
                comp ((requiring-resolve 'yggdrasil.composite/composite) [a b])
                opts {:remove-before (java.util.Date. 123) :dry-run? false}
-               report (<gc (p/gc-sweep! comp #{"snap-x"} opts))]
+               report (<gc (p/gc-sweep! comp #{(p/snapshot-id comp)} opts))]
            ;; gc is async-only → opts are coerced to :sync? false before fan-out
            (is (= (assoc opts :sync? false) (:opts @(:seen a))) "leaf a received the forwarded opts")
            (is (= (assoc opts :sync? false) (:opts @(:seen b))) "leaf b received the forwarded opts")
