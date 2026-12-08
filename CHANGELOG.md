@@ -3,7 +3,19 @@
 All notable changes to yggdrasil are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/); versions are `0.MINOR.<commit-count>`.
 
-## [0.3.54]
+## [0.4.54]
+
+### Changed
+
+- **Breaking for adapter authors and direct protocol callers:** the second
+  argument of `GarbageCollectable/gc-sweep!` is now `retain-ids`, the snapshots
+  to keep (`nil` means no external pins). The candidate snapshots to delete,
+  which this argument used to carry, move to the `:candidate-ids` option.
+  Callers of `gc/gc-sweep!` and `gc/gc-system!` are unaffected.
+- The `Registry` record has two new fields, `sweeps` and `pins`. Create
+  registries with the registry constructor rather than `->Registry`.
+- New registry operations `pin!`, `unpin!`, `begin-sweep!` and `end-sweep!`.
+  The `gc-sweep!` report gains a `:snapshots-deleted` count.
 
 ### Fixed
 
