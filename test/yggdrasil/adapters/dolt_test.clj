@@ -55,6 +55,19 @@
     (let [fix (make-fixture)]
       (compliance/test-system-identity fix))))
 
+(deftest ^:dolt sweep-reports-verified-absence
+  (when (dolt/dolt-available?)
+    (let [{:keys [create-system close!]} (make-fixture)
+          sys (create-system)]
+      (try
+        (let [head (p/snapshot-id sys)
+              absent "00000000000000000000000000000000"
+              report (p/gc-sweep! sys #{head} {:candidate-ids #{head absent "unknown-ref"}})]
+          (is (= #{absent} (:already-absent-snapshot-ids report)))
+          (is (empty? (:deleted-snapshot-ids report)))
+          (is (= head (p/snapshot-id sys))))
+        (finally (close! sys))))))
+
 (deftest ^:dolt snapshotable-tests
   (when (dolt/dolt-available?)
     (let [fix (make-fixture)]

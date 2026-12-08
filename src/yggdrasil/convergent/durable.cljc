@@ -863,11 +863,27 @@
 ;; below bounds that: a node written after the cutoff is kept, so a deref'd value
 ;; is drainable for ≥ the window (epoch default ⇒ keep everything ⇒ safe).
 
+(defn- sweep-store-id [{:keys [kv-store store-config]}]
+  (when kv-store
+    (let [backing (:backing kv-store)
+          path (if (= :file (:backend store-config))
+                 (:path store-config)
+                 (when (contains? backing :detected-old-blobs) (:base backing)))]
+      (cond
+        path [:file (:filesystem backing)
+              #?(:clj (if-let [fs (:filesystem backing)]
+                        (.toRealPath (.getPath ^java.nio.file.FileSystem fs (str path) (make-array String 0))
+                                     (make-array java.nio.file.LinkOption 0))
+                        (.getCanonicalPath (java.io.File. (str path))))
+                 :cljs path)]
+        (:state kv-store) [:memory (:state kv-store)]
+        :else kv-store))))
+
 (defn check-sweep-stores!
   "Independent mark-and-sweep operations must own disjoint stores. The
    composite performs one union mark for the children sharing its index store."
   [owners]
-  (let [stores (keep :kv-store owners)]
+  (let [stores (keep sweep-store-id owners)]
     (when-not (= (count stores) (count (set stores)))
       (throw (ex-info "Independent GC roots share a store; sweep through its owning composite"
                       {:type ::shared-gc-store})))))

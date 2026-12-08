@@ -7,15 +7,15 @@ where your live references are tracked.
 | Entry point | Use |
 | --- | --- |
 | `yggdrasil.workspace/gc!` | Sweep the systems currently added to a JVM workspace using its registry. |
-| `yggdrasil.gc/gc-sweep!` | Supply a registry and the systems to coordinate explicitly. |
+| `yggdrasil.gc/gc-sweep!` | Supply a registry and the systems to coordinate explicitly on the JVM. |
 | `yggdrasil.gc/gc-system!` | Run one system's collector using its native roots. Use this when no external registry references need protection. |
 
 All three return a partial-CPS computation. Consume its completion before
 using the report, closing the workspace, or releasing the underlying stores.
 In an async context, use partial-CPS `await`. On the JVM you can block at your
-application boundary as shown below. GC rejects `:sync? true`. The workspace
-entry point is JVM-only. On ClojureScript you can use single-system GC with a
-supported adapter, including the durable CRDTs.
+application boundary as shown below. GC rejects `:sync? true`. Coordinated GC
+and `gc/gc-report` are JVM-only. On ClojureScript you can use single-system GC
+with a supported adapter, including the durable CRDTs.
 
 ```clojure
 (require '[yggdrasil.workspace :as ws])
@@ -55,19 +55,27 @@ supported adapter, including the durable CRDTs.
   eligibility checks. Active holds are local to the registry instance. Reacquire
   them after a restart while the snapshots are still available, or use native
   retention for protection across processes and restarts.
-- **Composite snapshots.** Retained composite IDs resolve through the history
-  index to IDs in each child's namespace. Independent stores receive their own
-  retained and candidate IDs. Co-located durable children mark their own roots
-  and metadata, and the owning composite sweeps once over the combined marks,
-  preserving its index and manifest. Sweep those children through the owning
-  composite. The coordinator rejects duplicate Konserve stores among independent
-  owners it can identify.
+- **Composite snapshots.** Retained composite IDs resolve to child IDs from the
+  history index or the current tuple. The same sweep also protects holds and all
+  live observations registered directly under its child system IDs. Deregister
+  child observations when you no longer need that protection. To select child
+  snapshots for reclamation through a composite, register the composite
+  snapshots that refer to them.
+
+Use one Konserve store per independently swept durable CRDT. Share a store only
+through an owning composite that opens its children on the shared handle and
+sweeps once over their combined marks, including its index and manifest. The
+coordinator checks stores owned by the registry and by systems, including
+adopted children. It rejects independent owners of the same file store even
+when they use separately opened handles.
 
 The registry's observation window and the backend's physical cutoff are
 independent. Git uses its native prune policy unless `:grace-period-ms` is
-supplied, which also sets the adapter's reflog expiry horizon. Datahike defaults
-to an epoch `:remove-before` to preserve history and applies its native writer's
-age floor. For durable Konserve sweeps, `:remove-before` takes precedence over an
+supplied, which also sets the adapter's reflog expiry horizon. An explicit
+`:remove-before` intentionally removes unprotected history older than the cutoff,
+including ancestors of live branches. Datahike defaults to an epoch cutoff to
+preserve history and applies its native writer's age floor. For durable Konserve
+sweeps, `:remove-before` takes precedence over an
 explicit `:grace-period-ms`. With neither option, their cutoff is the epoch and
 no keys are reclaimed. The seven-day coordinator default is for selecting
 observations. Pass a physical window appropriate for your readers. Konserve
@@ -81,19 +89,20 @@ snapshot should hold it explicitly, as its storage may already be old.
    publish new observations or a backend applies its own retention policy.
 2. For each candidate system that is present and implements `GarbageCollectable`,
    re-read its live observations and holds under the registry's admission lock.
+   A composite reserves the registry namespaces of its children in the same step.
    This protects references that arrived during planning. Invoke the adapter
    only if targets remain. The second argument to `p/gc-sweep!` is the set of
    additional IDs to **retain**. `:candidate-ids` separately bounds explicit
    snapshot removal. An adapter must reject before deletion if it cannot mark a
    retained snapshot. A native collector may also reclaim unrelated garbage.
 3. Wait for the adapter to finish before deregistering anything. While its sweep
-   runs, the same registry admits registrations and holds for already marked
-   snapshots and other systems. It rejects a new reference to an unmarked
-   snapshot of that system with `:yggdrasil.registry/sweep-in-progress` in
+   runs, the same registry admits registrations and holds for the snapshots it
+   marked and for systems outside the sweep. It rejects a new reference to an
+   unmarked snapshot in a swept namespace with `:yggdrasil.registry/sweep-in-progress` in
    `ex-data`. Retry after the sweep only while you still have a valid snapshot.
    Registry-node GC briefly excludes admissions to the registry's own storage.
-4. Retire live observations only for snapshot IDs whose physical deletion the
-   adapter confirms. A delayed failure is recorded for that system and the
+4. Retire live observations for snapshot IDs the adapter confirms were deleted
+   or were already absent. A delayed failure is recorded for that system and the
    coordinator continues with the remaining systems. Its observations stay live
    on adapter rejection, even if some garbage was already removed. The sweep
    provides no cross-store rollback. After processing the systems, the
@@ -107,6 +116,10 @@ Yggdrasil. Releasing a reference or observing a successful run does not establis
 physical deletion. Fix reported errors before retrying, and expect backend age
 floors, native pins, and service-managed retention to defer reclamation.
 
+Serialize native branch creation from older snapshots with storage sweeps.
+Publishing a branch after marking can give it a fresh head that points to old,
+unmarked nodes eligible for deletion under the physical cutoff.
+
 ## Reading the reports
 
 | Coordinated result | Meaning |
@@ -118,24 +131,26 @@ floors, native pins, and service-managed retention to defer reclamation.
 
 A coordinated dry run also returns `:reachable`, `:candidates` (live), and
 `:released-candidates` (tombstoned), with empty sweep results and zero deletion
-counts. `gc/gc-report` provides a read-only summary of live candidates grouped by
-system. Planning or registry flush failures can fail the overall computation.
+counts. Review `:released-candidates` before the first sweep after an upgrade to
+see eligible legacy tombstones. `gc/gc-report` provides a read-only summary of
+live candidates grouped by system. Planning or registry flush failures can fail
+the overall computation.
 
 `gc/gc-system!` returns the adapter's report. Durable CRDTs report deleted storage
 keys. Composites collect per-child reports and include `:deleted` for a shared
 store sweep. In coordinated mode a composite confirms a candidate ID when a
-child reports deletion of a snapshot needed to reopen that composite snapshot.
+child confirms that a snapshot needed to reopen it was deleted or already absent.
 
 ## Adapter behavior
 
 | Adapter | Retention and reporting |
 | --- | --- |
-| Git | Temporarily anchors retained commits with native refs during `git gc`. Checks which candidate commits existed before GC and are missing afterward. `:pruned-loose` measures the change in loose-object count, which also reflects packing. |
-| Dolt | Temporarily tags retained commits during native GC and checks candidate commit presence before and after. |
+| Git | Temporarily anchors retained commits with native refs during `git gc`. Checks candidate commits before and after GC, reporting already-absent candidates separately from current deletions. `:pruned-loose` measures the change in loose-object count, which also reflects packing. |
+| Dolt | Temporarily tags retained commits during native GC and checks candidate commit presence before and after, with the same distinction as Git. |
 | Datahike | Pins retained commit records and their indexes through native GC. `:reclaimed` counts storage keys. Only returned addresses matching candidate snapshot IDs confirm deletion. |
 | Geschichte | Resolves retained logical commits to Datahike checkpoints and pins those checkpoints. History-preserving GC uses an epoch cutoff and refuses any other `:remove-before` with `:geschichte/unsafe-gc-cutoff`. `:reclaimed` counts completed key reclamation. It reports no logical commit deletions. |
 | Btrfs, OverlayFS, Podman, ZFS | Remove named candidates outside native and external roots and report removed IDs. Single-system GC supplies no candidates by default. Btrfs also has independent commit-time pruning, which you can disable with `:max-snapshots 0` if you want coordinated retention. |
-| IPFS | Runs repository GC after checking recursive native pins for retained and live commit CIDs, their parents, and payload roots. Parent and payload CIDs in commit records are strings and require their own pins. The adapter leaves pin ownership to callers and reports eligible CIDs observed in GC removal output. |
+| IPFS | Refuses repository GC unless retained and live commit CIDs, their ancestors, and their payload roots have recursive native pins. Parent and payload CIDs in commit records are strings and require their own pins. This applies to existing repositories and new commits. Callers manage the pins. The adapter reports eligible CIDs observed in GC removal output. |
 | Iceberg, lakeFS | Expiration is service-managed. The adapters report zero local snapshot deletions. |
 
 Git refs, Dolt tags, and Datahike pins acquired for a sweep are released during

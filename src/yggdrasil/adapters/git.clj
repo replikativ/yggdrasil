@@ -425,7 +425,9 @@
         {:system-id system-name :dry-run? true :loose-objects before}
         (let [prefix (str "refs/yggdrasil/gc/" (random-uuid) "/")
               pins (atom [])
-              candidates (existing-commits repo-path (:candidate-ids opts))
+              targets (into #{} (filter #(and (string? %) (re-matches #"(?:[0-9a-f]{40}|[0-9a-f]{64})" %)))
+                            (:candidate-ids opts))
+              candidates (existing-commits repo-path targets)
               grace (:grace-period-ms opts)
               horizon (when grace
                         (if (zero? grace) "now"
@@ -439,8 +441,11 @@
             (when horizon
               (git repo-path "reflog" "expire" (str "--expire=" horizon) "--all"))
             (apply git repo-path "gc" (when horizon [(str "--prune=" horizon)]))
-            {:system-id system-name :pruned-loose (- before (loose))
-             :deleted-snapshot-ids (set/difference candidates (existing-commits repo-path candidates))}
+            (let [pruned-loose (- before (loose))
+                  missing (set/difference targets (existing-commits repo-path targets))]
+              {:system-id system-name :pruned-loose pruned-loose
+               :deleted-snapshot-ids (set/intersection missing candidates)
+               :already-absent-snapshot-ids (set/difference missing candidates)})
             (finally
               (doseq [ref @pins] (git repo-path "update-ref" "-d" ref)))))))))
 

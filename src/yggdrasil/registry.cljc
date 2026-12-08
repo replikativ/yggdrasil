@@ -166,22 +166,39 @@
 
 (defn begin-sweep!
   "Freeze candidate membership against pin acquisition. Re-read entries under
-   the same admission lock as register! so observations since planning win."
-  [registry system-id planned roots]
-  (locking (:sweeps registry)
-    (when (or (::storage @(:sweeps registry)) (contains? @(:sweeps registry) system-id))
-      (throw (ex-info "Concurrent sweep" {:type ::sweep-in-progress :system-id system-id})))
-    (let [roots (into (set roots) (for [[sid id] (vals @(:pins registry)) :when (= sid system-id)] id))
-          live (filter #(= system-id (:system-id %)) (live-observations registry))
-          retained (into (set roots) (map :snapshot-id) (remove planned live))
-          targets (into #{} (comp (map :snapshot-id) (remove retained)) planned)
-          candidates (filter #(contains? targets (:snapshot-id %)) live)]
-      (swap! (:sweeps registry) assoc system-id retained)
-      {:retained retained :targets targets :entries (project-entries candidates)})))
+   the same admission lock as register! so observations since planning win.
+   A composite marks child observations and pins under their own system IDs."
+  ([registry system-id planned roots]
+   (begin-sweep! registry system-id planned roots []))
+  ([registry system-id planned roots child-ids]
+   (locking (:sweeps registry)
+     (let [scope (cons system-id child-ids)
+           active @(:sweeps registry)]
+       (when-not (apply distinct? scope)
+         (throw (ex-info "Composite sweep requires distinct system IDs"
+                         {:type ::overlapping-sweep-scope :system-id system-id})))
+       (when (or (::storage active) (some #(contains? active %) scope))
+         (throw (ex-info "Concurrent sweep" {:type ::sweep-in-progress :system-id system-id})))
+       (let [pins (group-by first (vals @(:pins registry)))
+             live-by-system (group-by :system-id (live-observations registry))
+             retained-ids (fn [sid observations]
+                            (into (into #{} (map second) (get pins sid))
+                                  (map :snapshot-id) observations))
+             live (get live-by-system system-id)
+             retained (into (retained-ids system-id (remove planned live)) roots)
+             retained-children (into {} (for [sid child-ids]
+                                          [sid (retained-ids sid (get live-by-system sid))]))
+             targets (into #{} (comp (map :snapshot-id) (remove retained)) planned)
+             candidates (filter #(contains? targets (:snapshot-id %)) live)]
+         (swap! (:sweeps registry) merge (assoc retained-children system-id retained))
+         (cond-> {:retained retained :targets targets :entries (project-entries candidates)}
+           (seq child-ids) (assoc :retained-children retained-children)))))))
 
-(defn end-sweep! [registry system-id]
-  (locking (:sweeps registry)
-    (swap! (:sweeps registry) dissoc system-id)))
+(defn end-sweep!
+  ([registry system-id] (end-sweep! registry system-id []))
+  ([registry system-id child-ids]
+   (locking (:sweeps registry)
+     (apply swap! (:sweeps registry) dissoc system-id child-ids))))
 
 (defn register!
   "Add a RegistryEntry (idempotent — content-addressed)."

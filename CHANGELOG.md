@@ -3,6 +3,31 @@
 All notable changes to yggdrasil are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/); versions are `0.MINOR.<commit-count>`.
 
+## [Unreleased] (0.4.x)
+
+### Upgrade notes for 0.4.54
+
+- `gc/gc-system!` returned a report map immediately for Git in 0.3.53. Starting
+  with 0.4.54, it returns a partial-CPS computation. Run or await it to perform
+  collection and receive the report.
+- Composite `gc-roots` now returns composite snapshot IDs. Child IDs belong
+  to the child's own system namespace.
+- The first coordinated sweep after upgrading can physically reclaim snapshots
+  named by eligible registry tombstones written by earlier versions. Preview
+  with `:dry-run? true` and inspect `:released-candidates` before sweeping.
+- IPFS repository GC now refuses to run unless live and retained commits,
+  their ancestors, and their payload roots have recursive native IPFS pins.
+  Existing repositories must supply these pins before sweeping.
+
+### Fixed
+
+- Composite GC protects holds and live registry observations under child system
+  IDs and can mark a current tuple produced by checkout before it is indexed.
+- Coordinated GC rejects independent sweeps over separately opened handles to
+  the same file-backed Konserve store, including stores of adopted children.
+- A later Git or Dolt sweep can retire an observation for a candidate verified
+  to be already absent. The deletion count reflects deletions in that pass.
+
 ## [0.4.54]
 
 ### Changed
@@ -11,7 +36,7 @@ All notable changes to yggdrasil are documented here. The format is based on
   argument of `GarbageCollectable/gc-sweep!` is now `retain-ids`, the snapshots
   to keep (`nil` means no external pins). The candidate snapshots to delete,
   which this argument used to carry, move to the `:candidate-ids` option.
-  Callers of `gc/gc-sweep!` and `gc/gc-system!` are unaffected.
+  See the upgrade notes above for the `gc/gc-system!` return value change.
 - The `Registry` record has two new fields, `sweeps` and `pins`. Create
   registries with the registry constructor rather than `->Registry`.
 - New registry operations `pin!`, `unpin!`, `begin-sweep!` and `end-sweep!`.

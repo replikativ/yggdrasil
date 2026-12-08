@@ -19,6 +19,7 @@
    to prevent cross-system reference breakage."
   (:refer-clojure :exclude [await])
   (:require [is.simm.partial-cps.core-async :as ca]
+            [yggdrasil.composite :as composite]
             [yggdrasil.protocols :as p]
             [yggdrasil.convergent.durable :as durable]
             [yggdrasil.registry :as reg]
@@ -111,26 +112,32 @@
 (defn- sweep-entries [registry system planned opts]
   (async
    (let [sid (p/system-id system)
-         {:keys [entries retained targets]} (reg/begin-sweep! registry sid (set planned) (p/gc-roots system))]
+         child-ids (composite/sweep-child-ids system)
+         {:keys [entries retained retained-children targets]}
+         (reg/begin-sweep! registry sid (set planned) (p/gc-roots system) child-ids)]
      (try
        (if (empty? targets)
          {:swept [] :snapshots-deleted 0}
-         (let [result (await (adapter-sweep system retained (assoc opts :candidate-ids targets)))]
+         (let [sweep-opts (cond-> (assoc opts :candidate-ids targets)
+                            (seq child-ids) (assoc ::composite/retained-children retained-children))
+               result (await (adapter-sweep system retained sweep-opts))]
            (if (contains? result :error)
              result
-             (let [deleted (t/deleted-snapshot-ids (:report result))
-                   swept (filterv #(contains? deleted (:snapshot-id %)) entries)]
+             (let [report (:report result)
+                   deleted (t/deleted-snapshot-ids report)
+                   missing (into (set deleted) (:already-absent-snapshot-ids report))
+                   swept (filterv #(contains? missing (:snapshot-id %)) entries)]
                (reg/deregister-batch! registry swept)
                {:swept swept :snapshots-deleted (count (filter #(contains? deleted %) targets))}))))
-       (finally (reg/end-sweep! registry sid))))))
+       (finally (reg/end-sweep! registry sid child-ids))))))
 
 (defn gc-sweep!
-  "Perform coordinated garbage collection.
+  "Perform coordinated garbage collection (JVM only).
 
    1. Compute reachable set from all systems
    2. Find candidates (unreachable + beyond grace period)
    3. Delegate to each system's GarbageCollectable.gc-sweep!
-   4. Only deregister entries whose snapshot the adapter reports deleted
+   4. Deregister entries whose snapshot the adapter confirms deleted or already absent
    5. Sweep freed PSS B-tree nodes from registry storage
 
    opts:
@@ -147,7 +154,7 @@
    ;; so the coordinator awaits it. Callers block at their OWN boundary.
    (let [opts (t/async-gc-opts "gc/gc-sweep!" opts)]
      (async
-      (durable/check-sweep-stores! (cons registry systems))
+      (durable/check-sweep-stores! (cons registry (mapcat composite/sweep-store-owners systems)))
       (let [grace-ms (or (:grace-period-ms opts)
                          (* 7 24 60 60 1000))
             reachable (into (compute-reachable-set systems) (compute-gc-roots systems))
@@ -189,7 +196,7 @@
 ;; ============================================================
 
 (defn gc-report
-  "Generate a GC report without performing any deletions.
+  "Generate a coordinated GC report without performing any deletions (JVM only).
 
    Returns:
      {:reachable    #{snapshot-id}
@@ -216,9 +223,8 @@
 (defn gc-system!
   "Reclaim unreachable storage for ONE GarbageCollectable system — datahike, git,
    or a composite of them — without a coordinator or registry. The system uses its
-   OWN reachability (every branch head + that head's history is always kept), so
-   this is the ergonomic entry for storage-GC adapters: callers needn't import
-   yggdrasil.protocols nor build a workspace.
+   own reachability and history policy. An explicit cutoff may remove ancestors
+   of live branches.
 
    opts (all optional, adapter-specific):
      :remove-before <java.util.Date> — datahike: also collapse snapshots before it
