@@ -56,6 +56,13 @@ coordination. A vector of unrelated substrate snapshot reads is not automaticall
 a coherent cross-system cut, and sequential publication is not a cross-store
 all-or-nothing transaction.
 
+Retain the source snapshot while opening a historical workspace. For coordinated
+GC, use a workspace hold on the source snapshot and release it when readers and
+recovery no longer need it. A snapshot ID or portable descriptor alone conveys
+identity. Use a native root for retention across independent registries or
+processes. The child's native cleanup owner governs the child resource lifetime.
+See [storage garbage collection](STORAGE_GC.md#what-stays-live).
+
 Regression obligations include A-to-C parent advancement while the historical
 child reads A, independent child writes, stable base/diff, exact resource
 disposal, missing-snapshot refusal, creation-failure cleanup and nested forks.
