@@ -57,6 +57,15 @@
                       {:args (vec args) :exit (:exit result)
                        :err (str/trim (:err result))})))))
 
+(defn- stored-commit? [repo-path id]
+  (try
+    (dolt repo-path "show" "--no-pretty" id)
+    true
+    (catch clojure.lang.ExceptionInfo e
+      (if (str/includes? (or (:err (ex-data e)) "") (str "Unable to resolve object ref " id))
+        false
+        (throw e)))))
+
 (defn- dolt-sql
   "Run a SQL query via dolt and return CSV rows as vectors of strings.
    First row is headers, rest are data rows."
@@ -382,11 +391,23 @@
       (set (map first rows))))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _opts]
-    (try
-      (dolt repo-path "gc")
-      (catch Exception _))
-    this))
+  (gc-sweep! [_ retain-ids opts]
+    (if (:dry-run? opts)
+      {:deleted-snapshot-ids #{}}
+      (let [tags (atom [])
+            targets (into #{} (filter #(and (string? %) (re-matches #"[0-9a-v]{32}" %))) (:candidate-ids opts))
+            candidates (into #{} (filter #(stored-commit? repo-path %)) targets)]
+        (try
+          (doseq [id retain-ids]
+            (let [tag (str "yggdrasil-gc-" (random-uuid))]
+              (dolt repo-path "tag" tag id)
+              (swap! tags conj tag)))
+          (dolt repo-path "gc")
+          (let [missing (into #{} (remove #(stored-commit? repo-path %)) targets)]
+            {:deleted-snapshot-ids (set/intersection missing candidates)
+             :already-absent-snapshot-ids (set/difference missing candidates)})
+          (finally
+            (doseq [tag @tags] (dolt repo-path "tag" "-d" tag))))))))
 
 ;; ============================================================
 ;; Factory functions

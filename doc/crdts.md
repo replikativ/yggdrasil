@@ -171,9 +171,11 @@ A durable CRDT store holds:
 
 - **Snapshot / as-of.** `snapshot-id` is a content hash (for two-half CRDTs, a small
   commit object `{:adds <root> :removals <root>}`); `as-of` re-opens the frozen value.
-- **GC.** `gc-sweep!` is mark-and-sweep: reachable nodes from the live + retained
-  snapshot roots are kept, the rest swept past a cutoff (`:remove-before` /
-  `:grace-period-ms`; epoch default reclaims nothing — pass a window in production).
+- **GC.** `gc-sweep!` keeps snapshot handles and the nodes needed by live and
+  explicitly retained snapshots. It returns deleted storage keys after applying
+  a physical cutoff (`:remove-before`, `:grace-period-ms`, or epoch by default).
+  Sweep co-located children through the owning composite. See
+  [storage garbage collection](../docs/STORAGE_GC.md).
 - **Two joins — same-store vs cross-store.** `-join` (the `PConvergent` method) is the
   *same-store* join: both replicas' values live in one konserve store, so it just
   unions the halves. `merge-peer!` is the *cross-store* counterpart: it first `ship!`s

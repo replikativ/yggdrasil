@@ -37,8 +37,8 @@ options may be ignored. Use the guarded operation instead.
 4. Construction, merge and discard refer to the same acquired resource. Do not
    allocate workspace F, reseat an opaque record onto H, then dispose F.
 5. Failure after acknowledged acquisition cleans only the owned resources.
-   Failure/uncertainty during allocation or cleanup must retain the exact
-   resource identity for reconciliation; it is not acknowledged disposal.
+   An uncertain outcome during allocation or cleanup retains the exact
+   resource identity for reconciliation.
 6. The descriptor is state provenance, not spending or access authority. An
    embedder still checks current permissions and grants resources separately.
 
@@ -55,6 +55,13 @@ therefore needs an explicit retained workspace image, with GC roots and capture
 coordination. A vector of unrelated substrate snapshot reads is not automatically
 a coherent cross-system cut, and sequential publication is not a cross-store
 all-or-nothing transaction.
+
+Retain the source snapshot while opening a historical workspace. For coordinated
+GC, use a workspace hold on the source snapshot and release it when readers and
+recovery no longer need it. A snapshot ID or portable descriptor alone conveys
+identity. Use a native root for retention across independent registries or
+processes. The child's native cleanup owner governs the child resource lifetime.
+See [storage garbage collection](STORAGE_GC.md#what-stays-live).
 
 Regression obligations include A-to-C parent advancement while the historical
 child reads A, independent child writes, stable base/diff, exact resource
@@ -77,12 +84,13 @@ and been disposed when another copy is discarded. Reseating overlay writes
 does not transfer ownership. Datahike merge-down uses its captured parent and
 does not acquire an additional unowned checkout lease.
 
-A throwing branch allocation is resolved by reading the branch registry
-through the owned canonical lease, not inferred from the exception. A
-registered branch was allocated and is disposed like any other; an
-unregistered one was not, and the lease is released. Either way the native
-error propagates. This relies on a returned native call having no write still
-in flight. Only a failed registry read leaves the allocation uncertain.
+After a failed branch allocation, read the branch registry through the
+owned canonical lease. Dispose a registered private branch or release the
+lease if the branch is absent, then propagate the native error. This relies
+on a returned native call having no write still in flight. A destination
+collision leaves ownership uncertain because registry membership cannot
+establish who created the branch. A failed registry read also leaves the
+allocation uncertain.
 
 Successful cleanup is idempotent. A concurrent cleanup cannot dispatch another
 release: it joins the running cleanup and returns or throws its outcome (a

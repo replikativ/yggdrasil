@@ -575,17 +575,17 @@
         #{})))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _opts]
-    (let [branches-dir (File. (str workspace-path "/branches"))]
-      (when (.exists branches-dir)
-        (doseq [branch-dir (.listFiles branches-dir)
-                :when (.isDirectory branch-dir)]
-          (let [snaps-dir (File. (str (.getPath branch-dir) "/snapshots"))]
-            (when (.exists snaps-dir)
-              (doseq [snap-id snapshot-ids]
-                (let [snap-path (str (.getPath snaps-dir) "/" snap-id)]
-                  (delete-recursive! snap-path))))))))
-    this))
+  (gc-sweep! [this retain-ids opts]
+    (let [targets (t/gc-targets retain-ids (p/gc-roots this) opts)]
+      {:deleted-snapshot-ids
+       (into #{} (for [branch (.listFiles (File. (str workspace-path "/branches")))
+                       dir (.listFiles (File. branch "snapshots"))
+                       :let [id (.getName dir)]
+                       :when (contains? targets id)]
+                   (do (delete-recursive! dir)
+                       (when (.exists dir)
+                         (throw (ex-info "Could not remove snapshot directory" {:path (str dir)})))
+                       id)))})))
 
 ;; ============================================================
 ;; Factory functions

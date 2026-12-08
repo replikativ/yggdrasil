@@ -9,6 +9,7 @@
 
   Requires datahike on the classpath. Only load this namespace when
   datahike is available as a dependency."
+  (:refer-clojure :exclude [await])
   (:require [yggdrasil.protocols :as p]
             [yggdrasil.types :as t]
             [yggdrasil.hooks :as hooks]
@@ -26,6 +27,7 @@
                :cljs [is.simm.partial-cps.async :refer [await]])
             #?(:clj [yggdrasil.macros :refer [async+sync]])
             [datahike.api :as d]
+            [datahike.gc-roots :as roots]
             [datahike.versioning :as dv]
             ;; fressian is the JVM-only value codec (org.fressian); the
             ;; register-system! call at the bottom is the only user, gated :clj.
@@ -47,6 +49,30 @@
    konserve/datahike calls so one body serves both platforms + any backend."
   [opts]
   (get opts :sync? #?(:clj true :cljs false)))
+
+(defn sweep-with-pins!
+  "Keep the named Datahike commit records and indexes throughout native GC.
+   The native writer retains authority over the physical age floor."
+  [conn retain-ids cutoff opts]
+  (async
+   (let [pins (atom [])]
+     (try
+       (loop [ids (seq retain-ids)]
+         (when-let [id (first ids)]
+           (let [addr (parse-uuid (str id))
+                 db @conn
+                 record (await (ca/chan->cps (k/get (:store db) addr nil opts)))]
+             (when-not record
+               (throw (ex-info "Unknown Datahike snapshot" {:snapshot-id id})))
+             (let [pin (await (ca/chan->cps (roots/pin! db {:record record :ttl-ms nil} opts)))]
+               (swap! pins conj pin)))
+           (recur (next ids))))
+       (await (ca/chan->cps (d/gc-storage conn cutoff)))
+       (finally
+         (loop [remaining (seq @pins)]
+           (when-let [id (first remaining)]
+             (await (ca/chan->cps (roots/release! @conn id opts)))
+             (recur (next remaining)))))))))
 
 (defn- reclaimed-count
   "Normalize datahike gc-storage's return (a count, or the collection of removed
@@ -962,27 +988,17 @@
            set)))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [_ _snapshot-ids opts]
-    ;; Reclaim unreachable datahike index blobs (orphaned hitchhiker-tree nodes
-    ;; left behind by every transaction). Datahike computes its OWN reachability
-    ;; — it always keeps every branch head + that head's history — so we ignore
-    ;; the coordinator's snapshot-ids and just forward the retention cutoff.
-    ;;   :remove-before <java.util.Date> — also collapse snapshots committed
-    ;;     before this instant. Default (Date. 0) = epoch = keep ALL history,
-    ;;     deleting only the orphaned rewrite garbage (safe to run anytime).
-    ;;   :dry-run?      — report nothing reclaimed without touching storage.
-    ;; `d/gc-storage` is datahike's async reclamation (writer → throwable-promise).
-    ;; GC is ASYNC-ONLY (yggdrasil never blocks): on BOTH platforms we yield a
-    ;; partial-cps CPS over the reclamation channel — await-able like every other
-    ;; adapter op; a caller that wants to wait blocks at its OWN boundary.
-    ;; Returns {:system-id … :reclaimed <key-count>} (or :dry-run?).
+  (gc-sweep! [_ retain-ids opts]
     (let [opts (t/async-gc-opts "datahike/gc-sweep!" opts)]
       (async
        (if (:dry-run? opts)
          {:system-id system-name :dry-run? true}
-         (let [remove-before (or (:remove-before opts) (#?(:clj java.util.Date. :cljs js/Date.) 0))
-               removed (await (ca/chan->cps (d/gc-storage conn remove-before)))]
-           {:system-id system-name :reclaimed (reclaimed-count removed)})))))
+         (let [cutoff (or (:remove-before opts) (#?(:clj java.util.Date. :cljs js/Date.) 0))
+               removed (await (sweep-with-pins! conn retain-ids cutoff opts))]
+           {:system-id system-name :reclaimed (reclaimed-count removed)
+            :deleted-snapshot-ids (if (coll? removed)
+                                    (into #{} (comp (map str) (filter (set (:candidate-ids opts)))) removed)
+                                    #{})})))))
 
   p/Mergeable
   (merge! [this source] (p/merge! this source {}))

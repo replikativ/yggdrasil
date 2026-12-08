@@ -548,17 +548,14 @@
         #{})))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _opts]
-    (let [meta-dir (File. (str workspace-path "/metadata"))]
-      (when (.exists meta-dir)
-        (doseq [branch-dir (.listFiles meta-dir)
-                :when (.isDirectory branch-dir)]
-          (let [branch (.getName branch-dir)]
-            (doseq [snap-id snapshot-ids]
-              (let [img (image-name system-id branch (str snap-id))]
-                (when (image-exists? img)
-                  (try (podman "rmi" img) (catch Exception _)))))))))
-    this))
+  (gc-sweep! [this retain-ids opts]
+    (let [targets (t/gc-targets retain-ids (p/gc-roots this) opts)]
+      {:deleted-snapshot-ids
+       (into #{} (for [id targets
+                       branch (.listFiles (File. (str workspace-path "/metadata")))
+                       :let [image (image-name system-id (.getName branch) (str id))]
+                       :when (image-exists? image)]
+                   (do (podman "rmi" image) id)))})))
 
 ;; ============================================================
 ;; Factory functions

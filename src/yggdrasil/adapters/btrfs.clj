@@ -613,20 +613,14 @@
         #{})))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _opts]
-    ;; Delete snapshot subvolumes for the given IDs across all branches
-    (let [all-branches (->> (File. (str base-path "/branches"))
-                            (.listFiles)
-                            (filter #(.isDirectory %))
-                            (map #(.getName %)))]
-      (doseq [branch all-branches]
-        (let [snap-dir (snapshots-path base-path branch)]
-          (doseq [snap-id snapshot-ids]
-            (let [snap-path (str snap-dir "/" snap-id)]
-              (when (subvolume-exists? snap-path)
-                (try (delete-subvolume! snap-path)
-                     (catch Exception _))))))))
-    this))
+  (gc-sweep! [this retain-ids opts]
+    (let [targets (t/gc-targets retain-ids (p/gc-roots this) opts)]
+      {:deleted-snapshot-ids
+       (into #{} (for [branch (.listFiles (File. (str base-path "/branches")))
+                       snapshot (.listFiles (File. (snapshots-path base-path (.getName branch))))
+                       :let [id (.getName snapshot)]
+                       :when (and (contains? targets id) (subvolume-exists? (.getPath snapshot)))]
+                   (do (delete-subvolume! (.getPath snapshot)) id)))})))
 
 ;; ============================================================
 ;; Factory functions

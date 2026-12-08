@@ -99,15 +99,17 @@
                    (recur (<? (cmp/update-subsystem comp "a" #(g/conj % (first es)))) (rest es))
                    comp))
           comp (<? (p/commit! comp "c1"))
+          retained (<? (p/snapshot-id comp))
           comp (<? (cmp/update-subsystem comp "a" #(g/conj % 600)))
           comp (<? (p/commit! comp "c2"))              ; supersedes c1's index + sub trees
           before (count (<? (ca/sync-or-cps (k/keys (:kv-store comp) {:sync? sync?}) {:sync? sync?})))
           ;; cutoff 1s ahead = "reclaim every orphan up to now" (reachable nodes are
           ;; spared by the whitelist, not the timestamp; a bare `now` can collide).
-          report (<gc (p/gc-sweep! comp nil {:remove-before (future-date)}))
+          report (<gc (p/gc-sweep! comp #{retained} {:remove-before (future-date)}))
           after  (count (<? (ca/sync-or-cps (k/keys (:kv-store comp) {:sync? sync?}) {:sync? sync?})))]
       (is (seq (:deleted report)) "reclaimed nodes from the superseded trees")
       (is (< after before) "the shared store shrank")
+      (is (= (set (range 600)) (get (<? (p/as-of comp retained)) "a")))
       (is (= (set (range 601)) (<? (g/elements (cmp/get-subsystem comp "a")))) "live sub state intact")
       (let [sid (<? (p/snapshot-id comp))]
         (is (some? (p/snapshot-meta comp sid)) "history still resolves")

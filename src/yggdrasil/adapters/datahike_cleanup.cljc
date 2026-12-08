@@ -2,6 +2,7 @@
   "Native ownership of overlay cleanup, independent of temporary parents.
    Optional Datahike dependency. Owners are opaque process-local resources,
    not portable semantic state, transport receipts or authorization."
+  (:refer-clojure :exclude [await])
   (:require #?(:clj [clojure.core.async :as a]
                :cljs [cljs.core.async :as a])
             [datahike.api :as d]
@@ -133,11 +134,11 @@
 
 (defn construction-failed!
   "Resolve or retain a failed construction step. A throwing branch allocation
-   is resolved by observing the branch registry through our canonical lease,
-   never inferred from the exception: an unregistered branch was not allocated,
-   so the lease is released; a registered one was, so it is disposed. Either way
-   the native error is rethrown. Any other step, or a failed observation,
-   retains an uncertain owner with its acquisition locators."
+   is resolved through the branch registry and our canonical lease. If the
+   private branch is absent, release the lease; if registered, dispose it.
+   A destination collision retains the owner because the registry cannot
+   establish ownership. Other failed steps and failed observations also
+   retain an uncertain owner with its acquisition locators."
   ([owner error] (construction-failed! owner error {}))
   ([owner error opts]
    (let [s? (sync? opts)]
@@ -145,7 +146,9 @@
                  (async
                   (cond
                     (identical? owner (::owner (ex-data error))) (throw error)
-                    (not= :branch-allocation (:in-flight @(state owner))) (failed! owner error)
+                    (or (not= :branch-allocation (:in-flight @(state owner)))
+                        (= :branch-already-exists (:type (ex-data error))))
+                    (failed! owner error)
                     :else
                     (let [{:keys [cleanup-conn branch]} @(state owner)
                           registered (try

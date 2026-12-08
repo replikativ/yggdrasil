@@ -18,7 +18,6 @@
   (:refer-clojure :exclude [await ancestors])
   (:require [clojure.set :as set]
             [clojure.string :as str]
-            [datahike.api :as d]
             [geschichte.async :as execution]
             [geschichte.bytes :as gbytes]
             [geschichte.diff :as gdiff]
@@ -26,11 +25,14 @@
             [geschichte.query :as query]
             [geschichte.repo :as repo]
             [geschichte.workspace :as workspace]
-            [is.simm.partial-cps.async :refer [await]]
+            #?(:clj [is.simm.partial-cps.async :refer [async await]]
+               :cljs [is.simm.partial-cps.async :refer [await]])
             [yggdrasil.protocols :as p]
+            [yggdrasil.adapters.datahike :as datahike]
             [yggdrasil.adapters.datahike-cleanup :as cleanup]
             [yggdrasil.types :as t])
-  #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]))
+  #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]
+                            [is.simm.partial-cps.async :refer [async]]))
   #?(:clj (:require [geschichte.macros :refer [platform-async]])))
 
 (defn- branch-ref [name]
@@ -301,39 +303,62 @@
 (defn- owned-overlay
   "Allocate one overlay with independent native cleanup ownership. Historical
    and ordinary construction share acknowledgement and failure semantics."
-  [parent conn system-name base historical-commit]
+  ([parent conn system-name base historical-commit]
+   (owned-overlay parent conn system-name base historical-commit nil nil))
+  ([parent conn system-name base historical-commit checkpoint-db origin]
+   (platform-async
+    ;; A UUID may start with a digit. Prefix generated names so their keyword
+    ;; representation also round-trips through EDN checkpoint/artifact readers.
+    (let [branch (workspace/branch-key (str "overlay-" (random-uuid)))
+          owner (cleanup/owner conn branch base)
+          child (atom nil)]
+      (try
+        (await (cleanup/acquire! owner execution/default-opts))
+        (cleanup/allocating! owner)
+        (if checkpoint-db
+          (await (workspace/fork-at-checkpoint! conn branch origin checkpoint-db))
+          (await (workspace/fork! conn branch)))
+        (cleanup/allocated! owner)
+        (let [child-conn (await (cleanup/connect-child! owner execution/default-opts))]
+          (reset! child child-conn)
+          (when checkpoint-db
+            (workspace/verify-checkpoint-workspace! checkpoint-db @child-conn branch))
+          (when historical-commit
+            (await (repo/materialize-bytes! child-conn [] {:force? true}))
+            (await (repo/reset! child-conn historical-commit {:mode :hard})))
+          (->GeschichteOverlay parent (atom (->GeschichteSystem child-conn system-name))
+                               branch base :frozen child-conn owner))
+        (catch #?(:clj Throwable :cljs :default) error
+          (if @child
+            (let [cleanup-error (try (await (cleanup/discard! owner execution/default-opts)) nil
+                                     (catch #?(:clj Throwable :cljs :default) failure failure))]
+              (if cleanup-error
+                (throw (ex-info "Geschichte overlay construction cleanup is uncertain"
+                                {:type ::historical-construction-incomplete
+                                 :cleanup (cleanup/info owner) :yggdrasil.adapters.datahike-cleanup/owner owner
+                                 :cleanup-errors [cleanup-error]} error))
+                (throw error)))
+            (await (cleanup/construction-failed! owner error execution/default-opts)))))))))
+
+(defn- resolve-checkpoint-origin [parent conn checkpoint opts]
   (platform-async
-   (let [branch (workspace/branch-key (random-uuid))
-         owner (cleanup/owner conn branch base)
-         child (atom nil)]
-     (try
-       (await (cleanup/acquire! owner execution/default-opts))
-       (cleanup/allocating! owner)
-       (await (workspace/fork! conn branch))
-       (cleanup/allocated! owner)
-       (let [child-conn (await (cleanup/connect-child! owner execution/default-opts))]
-         (reset! child child-conn)
-         (when historical-commit
-           (await (repo/materialize-bytes! child-conn [] {:force? true}))
-           (await (repo/reset! child-conn historical-commit {:mode :hard})))
-         (->GeschichteOverlay parent (atom (->GeschichteSystem child-conn system-name))
-                              branch base :frozen child-conn owner))
-       (catch #?(:clj Throwable :cljs :default) error
-         (if @child
-           (let [cleanup-error (try (await (cleanup/discard! owner execution/default-opts)) nil
-                                    (catch #?(:clj Throwable :cljs :default) failure failure))]
-             (if cleanup-error
-               (throw (ex-info "Geschichte overlay construction cleanup is uncertain"
-                               {:type ::historical-construction-incomplete
-                                :cleanup (cleanup/info owner) :yggdrasil.adapters.datahike-cleanup/owner owner
-                                :cleanup-errors [cleanup-error]} error))
-               (throw error)))
-           (await (cleanup/construction-failed! owner error execution/default-opts))))))))
+   (when-not (p/supports-checkpoint-overlay? parent opts)
+     (throw (ex-info "Unsupported Geschichte checkpoint mode" {:type ::invalid-checkpoint})))
+   (let [db (await (workspace/resolve-checkpoint conn checkpoint (select-keys opts [:sync?])))
+         base (get (query/refs db) (query/current-ref db))]
+     {:db db :base (some-> base str)})))
+
+(defn- checkpoint-overlay [parent conn system-name {:keys [checkpoint] :as opts}]
+  (platform-async
+   (let [{:keys [db base]}
+         (await (resolve-checkpoint-origin parent conn checkpoint (dissoc opts :checkpoint)))]
+     (assoc (await (owned-overlay parent conn system-name base nil db checkpoint))
+            :checkpoint checkpoint))))
 
 (defn- historical-overlay
   "Construct one owned physical workspace at a committed logical snapshot.
    Never check out or reset the source connection. Failed construction only
-   disposes resources whose allocation returned an acknowledgement."
+   disposes resources whose ownership has been established."
   [parent conn system-name {:keys [snapshot mode] :as opts}]
   (platform-async
    (when (or (nil? snapshot)
@@ -355,7 +380,8 @@
   (system-type [_] :geschichte)
   (capabilities [_]
     (assoc (t/->Capabilities true true true true true false true false true)
-           :snapshot-overlay true))
+           :snapshot-overlay true :checkpoint-overlay true
+           :checkpoint-overlay-modes #{#?(:clj :sync :cljs :async)}))
 
   p/Snapshotable
   (snapshot-id [_] (some-> (head conn) :geschichte.commit/id str))
@@ -559,33 +585,11 @@
     (->> (repo/refs conn)
          vals
          (remove nil?)
-         (keep (fn [cid] (:geschichte.commit/snapshot (repo/commit-by-id conn cid))))
          (map str)
          set))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [_ _snapshot-ids opts]
-    ;; Reclaim orphaned Datahike index blobs. Datahike computes its own
-    ;; reachability, so the coordinator's snapshot-ids are ignored — same
-    ;; contract as the datahike adapter.
-    ;;
-    ;; A NON-EPOCH `:remove-before` IS REFUSED, and that is the whole point of
-    ;; this method existing rather than letting the generic adapter run.
-    ;; `:geschichte.commit/snapshot` resolves through `d/commit-as-db`, so a
-    ;; Datahike commit record IS a Git tree — and Datahike follows ancestry only
-    ;; while a record is newer than the cutoff, because its own liveness rule is
-    ;; reachability AND recency. Geschichte's refs are ordinary datoms, invisible
-    ;; to that rule, so every commit looks like unreferenced old history.
-    ;;
-    ;; Measured: three commits plus a non-epoch cutoff reclaimed 75 keys, after
-    ;; which `repo/tree`, `repo/status` and `repo/tree-at` all throw "Geschichte
-    ;; commit names a missing Datahike checkpoint" while `repo/read` still works
-    ;; — a silently half-destroyed repository. Refusing is strictly better than
-    ;; reclaiming and bricking.
-    ;;
-    ;; Epoch (the default) is safe and reclaims writes published to Konserve
-    ;; that no transaction ever made reachable: interrupted pack imports, killed
-    ;; agents, aborted large writes.
+  (gc-sweep! [_ retain-ids opts]
     (let [opts (t/async-gc-opts "geschichte/gc-sweep!" opts)
           rb   (:remove-before opts)
           epoch (#?(:clj java.util.Date. :cljs js/Date.) 0)]
@@ -597,19 +601,31 @@
                         {:type :geschichte/unsafe-gc-cutoff
                          :remove-before rb
                          :system system-name})))
-      (platform-async
+      (async
        (if (:dry-run? opts)
          {:system-id system-name :dry-run? true}
-         (let [removed (await (execution/io-result (d/gc-storage conn epoch)
-                                                   execution/default-opts))]
+         (let [checkpoints (mapv (fn [id]
+                                   (or (:geschichte.commit/snapshot (resolve-commit conn id))
+                                       (throw (ex-info "Unknown Geschichte snapshot" {:snapshot-id id}))))
+                                 retain-ids)
+               removed (await (datahike/sweep-with-pins! conn checkpoints epoch opts))]
            {:system-id system-name
-            :reclaimed (if (counted? removed) (count removed) 0)})))))
+            :reclaimed (cond (number? removed) removed
+                             (counted? removed) (count removed)
+                             :else 0)})))))
+
+  p/CheckpointOriginValidator
+  (-validate-checkpoint-origin [this descriptor opts]
+    (platform-async
+     (await (resolve-checkpoint-origin this conn descriptor opts))
+     descriptor))
 
   p/Overlayable
   (overlay [this opts]
-    (if (contains? opts :snapshot)
-      (historical-overlay this conn system-name opts)
-      (owned-overlay this conn system-name (p/snapshot-id this) nil))))
+    (cond
+      (contains? opts :checkpoint) (checkpoint-overlay this conn system-name opts)
+      (contains? opts :snapshot) (historical-overlay this conn system-name opts)
+      :else (owned-overlay this conn system-name (p/snapshot-id this) nil))))
 
 (defn create
   "Wrap an initialized Geschichte connection as a Yggdrasil system."
