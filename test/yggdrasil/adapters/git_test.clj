@@ -123,10 +123,10 @@
             error (ex-info "Unable to count objects after GC" {})]
         (reg/register! registry entry)
         (let [report (with-redefs-fn {#'git/git (fn [repo command & args]
-                                                 (if (and (= command "count-objects")
-                                                          (= 2 (swap! count-calls inc)))
-                                                   (throw error)
-                                                   (apply git-command repo command args)))}
+                                                  (if (and (= command "count-objects")
+                                                           (= 2 (swap! count-calls inc)))
+                                                    (throw error)
+                                                    (apply git-command repo command args)))}
                        sweep)]
           (is (= {(p/system-id sys) error} (:errors report)))
           (is (= 1 (count (reg/snapshot-refs registry candidate))))
