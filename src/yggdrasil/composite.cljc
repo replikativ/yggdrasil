@@ -13,7 +13,7 @@
    Key aggregation strategies:
      branches  → intersection (only branches valid in ALL sub-systems)
      conflicts → union        (any sub-system conflict is a composite conflict)
-     gc-roots  → union        (any sub-system root is a composite root)
+     gc-roots  → composite snapshot IDs (child roots stay in their own namespace)
 
    Uses VALUE SEMANTICS: mutating operations return new CompositeSystem values.
 
@@ -43,6 +43,7 @@
                                subs in ONE store, so `:composite/root` is the
                                lone causal gate (the network-atomic, browser/
                                local-first form)."
+  (:refer-clojure :exclude [await])
   (:require [yggdrasil.protocols :as p]
             [yggdrasil.types :as t]
             [yggdrasil.storage :as store]
@@ -54,6 +55,7 @@
             [clojure.set :as set]
             [clojure.string :as str]
             [hasch.core :as hasch]
+            [is.simm.partial-cps.core-async :as ca]
             #?(:clj  [is.simm.partial-cps.async :refer [async await]]
                :cljs [is.simm.partial-cps.async :refer [await]])
             #?(:clj [yggdrasil.macros :refer [async+sync]]))
@@ -86,19 +88,21 @@
 ;; Composite snapshot-id (async+sync — awaits each sub's snapshot-id)
 ;; ============================================================
 
-(defn- composite-snapshot-id
-  "Deterministic UUID from sorted [system-id snapshot-id] pairs. Same combination
-   of sub-system states always yields the same ID. (async+sync — sub snapshot-id
-   is async on cljs.)"
+(defn- snapshot-pairs
   [systems opts]
   (async+sync (:sync? opts)
               (async
-               (let [pairs (loop [ss (sort-by key systems) acc []]
-                             (if (seq ss)
-                               (let [[sid sys] (first ss)]
-                                 (recur (rest ss) (conj acc [sid (await (p/snapshot-id sys))])))
-                               acc))]
-                 (str (hasch/uuid (pr-str pairs)))))))
+               (loop [ss (seq (sort-by key systems)) pairs []]
+                 (if-let [[sid sys] (first ss)]
+                   (recur (next ss) (conj pairs [sid (await (p/snapshot-id sys))]))
+                   pairs)))))
+
+(defn- snapshot-pairs-id [pairs]
+  (str (hasch/uuid (pr-str pairs))))
+
+(defn- composite-snapshot-id [systems opts]
+  (async+sync (:sync? opts)
+              (async (snapshot-pairs-id (await (snapshot-pairs systems opts))))))
 
 ;; ============================================================
 ;; Capability intersection
@@ -206,52 +210,41 @@
   [kv-store sys]
   (boolean (and kv-store (identical? kv-store (:kv-store sys)) (get-in sys [:config :cell-ns]))))
 
+(defn- child-snapshots [systems index-atom ids]
+  (async
+   (let [indexed (mapv #(resolve-sub-snapshots index-atom %) ids)]
+     (if (every? some? indexed)
+       indexed
+       (let [pairs (await (ca/->cps (snapshot-pairs systems c/default-opts)))
+             current-id (snapshot-pairs-id pairs)
+             current (into {} pairs)]
+         (mapv (fn [id resolved]
+                 (or resolved
+                     (when (= current-id (str id)) current)
+                     (throw (ex-info "Unknown composite snapshot" {:snapshot-id id}))))
+               ids indexed))))))
+
 (defn- unified-gc!
-  "Shared-store composite GC: flush the index + every co-located sub, then ONE
-   mark-and-sweep over the UNION of the composite index root and every sub root,
-   sparing all pointer cells (per-sub [:crdt/roots id]/[:crdt/freed id] + the
-   manifest). A per-sub gc! would delete siblings (unreachable from one sub's
-   roots), so the composite must sweep as a whole. (async+sync) Returns the
-   reclamation report {:deleted <set-of-keys>}."
-  [kv-store storage index-atom systems opts]
-  (let [opts (t/async-gc-opts "composite/unified-gc!" opts)]
-    (async+sync (:sync? opts)
-                (async
-               ;; persist the latest state we mean to keep
-                 (loop [ss (seq systems)]
-                   (when ss
-                     (when (satisfies? p/Committable (val (first ss)))
-                     ;; thread the async-only gc opts (`:sync? false`) so the sub's
-                     ;; commit!/flush! runs async and returns an `await`-able CPS
-                     ;; (the no-opts arity defaults to c/default-opts = :sync? true
-                     ;; on the JVM → a plain value that can't be awaited here).
-                       (await (p/commit! (val (first ss)) nil opts)))
-                     (recur (next ss))))
-                 (await (persist-index! kv-store storage index-atom opts))
-                 (let [comp-root (await (kb/k-get kv-store composite-root-key opts))
-                       ;; per sub: enumerate its branch registry → collect every head's roots
-                       ;; (else GC sweeps a sibling branch's live nodes) + spare its cells.
-                       [sub-roots sub-spare]
-                       (loop [ss (seq systems) roots [] spare #{}]
-                         (if ss
-                           (let [s        (val (first ss))
-                                 cfg      (:config s)
-                                 branches (await (d/load-branches (:kv-store s) cfg opts))
-                                 rs       (loop [bs (seq branches) acc []]
-                                            (if bs
-                                              (let [h (await (d/load-head (:kv-store s) (first bs) cfg opts))]
-                                                (recur (next bs) (into acc (d/head-roots h))))
-                                              acc))]
-                             (recur (next ss) (into roots rs)
-                                    (into spare (d/head-cell-keys cfg branches))))
-                           [roots spare]))
-                       roots (filterv some? (cons comp-root sub-roots))
-                       spare (conj sub-spare composite-subs-key)
-                       deleted (await (d/gc! kv-store roots
-                                             {:roots-key composite-root-key
-                                              :freed-key composite-freed-key}
-                                             (assoc opts :spare-keys spare)))]
-                   {:deleted deleted})))))
+  "Mark each co-located CRDT using its own snapshot representation. Sweep their
+   shared store once, including the composite index and manifest."
+  [kv-store storage index-atom systems retained opts]
+  (async
+   (await (persist-index! kv-store storage index-atom opts))
+   (let [root (await (kb/k-get kv-store composite-root-key opts))
+         marked (loop [subs (seq systems) keys #{composite-subs-key}]
+                  (if-let [[sid sys] (first subs)]
+                    (let [reachable (await (p/gc-sweep! sys (get retained sid) (assoc opts ::d/mark-only? true)))]
+                      (recur (next subs) (into keys reachable)))
+                    keys))]
+     {:deleted (await (d/gc! kv-store [root]
+                             {:roots-key composite-root-key :freed-key composite-freed-key}
+                             (assoc opts :spare-keys marked)))})))
+
+(defn- affected-candidates [candidates child-ids]
+  (into #{} (for [[id entry] candidates
+                  :when (some (fn [[sid snap]] (contains? (get child-ids sid) snap))
+                              (:sub-snapshots entry))]
+              id)))
 
 ;; ============================================================
 ;; CompositeOverlay — the composite's isolated workspace
@@ -317,6 +310,8 @@
 ;; ============================================================
 ;; CompositeSystem (fiber product / pullback)
 ;; ============================================================
+
+(declare sweep-store-owners)
 
 (defrecord CompositeSystem
            [systems              ;; {system-id → system}
@@ -560,35 +555,47 @@
           systems))
 
   p/GarbageCollectable
-  (gc-roots [_]
+  (gc-roots [this]
+    ;; Child IDs belong to the child. The current tuple may precede indexing.
     (async+sync (:sync? c/default-opts)
-                (async
-                 (if (empty? systems)
-                   #{}
-                   (loop [ss (seq systems) acc #{}]
-                     (if ss
-                       (recur (next ss) (set/union acc (await (p/gc-roots (val (first ss))))))
-                       acc))))))
+                (async #{(await (p/snapshot-id this))})))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [_ snapshot-ids gopts]
-    ;; gopts = GC window. GC is async-only — coerce to `:sync? false` (throws on
-    ;; explicit `:sync? true`) for OUR dispatch + the unified path; forward the coerced
-    ;; gopts to sub gc-sweep!s (each self-normalizes / re-coerces idempotently).
-    (let [gopts (t/async-gc-opts "composite/gc-sweep!" gopts)]
-      (async+sync (:sync? (merge c/default-opts gopts))
-                  (async
-                   (if (and kv-store (seq systems)
-                            (every? (fn [[_ sys]] (colocated? kv-store sys)) systems))
-                   ;; SHARED store → ONE unified mark-and-sweep over the union of roots
-                   ;; (a per-sub sweep would delete siblings/index nodes).
-                     (await (unified-gc! kv-store storage index-atom systems (merge c/default-opts gopts)))
-                   ;; SEPARATE stores → each sub owns its store, safe to fan out.
-                     (loop [ss (seq systems) acc {}]
-                       (if ss
-                         (let [[sid sys] (first ss)]
-                           (recur (next ss) (assoc acc sid (await (p/gc-sweep! sys snapshot-ids gopts)))))
-                         acc)))))))
+  (gc-sweep! [this retain-ids opts]
+    (let [opts (t/async-gc-opts "composite/gc-sweep!" opts)
+          candidates (select-keys @index-atom (:candidate-ids opts))
+          by-store (group-by (fn [[_ sys]] (colocated? kv-store sys)) systems)]
+      (async
+       (d/check-sweep-stores! (sweep-store-owners this))
+       (let [retained (await (child-snapshots systems index-atom retain-ids))
+             child-roots (::retained-children opts)
+             retained-by-child (into {} (for [sid (keys systems)]
+                                          [sid (into (get child-roots sid #{}) (keep #(get % sid)) retained)]))
+             shared (get by-store true)
+             shared-report (when (seq shared)
+                             (await (unified-gc! kv-store storage index-atom shared retained-by-child (d/sweep-window opts))))
+             reports (loop [subs (seq (get by-store false)) reports {}]
+                       (if-let [[sid sys] (first subs)]
+                         (let [targets (into #{} (keep #(get (:sub-snapshots %) sid)) (vals candidates))
+                               child-opts (cond-> opts (:candidate-ids opts) (assoc :candidate-ids targets))
+                               report (await (ca/->cps (p/gc-sweep! sys (get retained-by-child sid) child-opts)))]
+                           (recur (next subs) (assoc reports sid report)))
+                         reports))
+             result (merge reports shared-report)]
+         (if (:candidate-ids opts)
+           (let [deleted (into {} (for [[sid sys] systems]
+                                    [sid (t/deleted-snapshot-ids
+                                          (if (colocated? kv-store sys)
+                                            (:deleted shared-report)
+                                            (get reports sid)))]))
+                 already-absent (into {} (map (fn [[sid report]] [sid (:already-absent-snapshot-ids report)]))
+                                      reports)
+                 deleted-ids (affected-candidates candidates deleted)]
+             (assoc result :deleted-snapshot-ids
+                    deleted-ids
+                    :already-absent-snapshot-ids
+                    (set/difference (affected-candidates candidates already-absent) deleted-ids)))
+           result)))))
 
   p/Overlayable
   ;; overlay every sub-system → a CompositeOverlay (a map of sub-overlays). The
@@ -599,6 +606,16 @@
     (->CompositeOverlay this
                         (reduce-kv (fn [acc sid sys] (assoc acc sid (p/overlay sys o))) {} systems)
                         (or (:mode o) :frozen))))
+
+(defn ^:no-doc sweep-store-owners [system]
+  (cons system
+        (when (instance? CompositeSystem system)
+          (mapcat sweep-store-owners
+                  (remove #(colocated? (:kv-store system) %) (vals (:systems system)))))))
+
+(defn ^:no-doc sweep-child-ids [system]
+  (map p/system-id
+       (rest (tree-seq #(instance? CompositeSystem %) (comp vals :systems) system))))
 
 ;; ============================================================
 ;; Lifecycle

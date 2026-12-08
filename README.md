@@ -58,9 +58,10 @@ A typical workflow: fork isolated branches across a Git repo and a Datahike data
 
 ;; 7. Clean up
 (p/delete-branch! git-sys :agent-42)
-(ws/gc! w)
 (ws/close! w)
 ```
+
+To reclaim storage before closing the workspace, see [Garbage Collection](#garbage-collection).
 
 ## Installation
 
@@ -94,7 +95,7 @@ These are the supported namespaces. **Everything else under `yggdrasil.*` is imp
 - `yggdrasil.compose` — mechanical multi-system commit/discard helpers.
 - `yggdrasil.workspace` — HLC-coordinated multi-system workspace + ref management.
 - `yggdrasil.registry` — cross-system snapshot registry (a durable 2P-Set lens).
-- `yggdrasil.gc` — coordinated garbage collection across systems.
+- `yggdrasil.gc` — coordinated and single-system [storage garbage collection](docs/STORAGE_GC.md).
 - `yggdrasil.migrate` — on-disk store migration between yggdrasil versions.
 
 **Adapters** (pick a backend; call its `create` / `init!`)
@@ -202,14 +203,15 @@ These are the supported namespaces. **Everything else under `yggdrasil.*` is imp
 | ZFS | snapshots | clones | linear | - | - | poll | yes | yes | yes |
 | Btrfs | ro snapshots | subvolumes | full DAG | file-level | - | poll | yes | yes | yes |
 | IPFS | commit CIDs | IPNS names | full DAG | manual | - | poll | yes | - | yes |
-| Iceberg | snapshots | branches | full DAG | manual | - | poll | yes | - | yes |
+| Iceberg | snapshots | branches | full DAG | manual | - | poll | service-managed | - | yes |
 | Datahike | commit-id | branch! | full DAG | merge! | branch fork | via hooks¹ | yes | - | - |
+| Geschichte | logical commits | logical refs | full DAG | 3-way | Datahike workspace | - | yes | - | yes |
 | Scriptum | generations | COW dirs | full DAG | add-only | - | - | yes | yes | yes |
 | OverlayFS | upper dir archives | overlay dirs | full DAG | file-level | - | poll | yes | yes | yes |
 | Podman | image layers | containers | full DAG | diff+apply | - | poll | yes | - | yes |
-| LakeFS | commits | branches | full DAG | 3-way | - | poll | yes | - | yes |
+| LakeFS | commits | branches | full DAG | 3-way | - | poll | service-managed | - | yes |
 | Dolt | commits | branches | full DAG | 3-way | - | poll | yes | yes | yes |
-| **Composite** | composite UUID | intersection | composite DAG | per-system | - | - | union | - | delegates |
+| **Composite** | composite UUID | intersection | composite DAG | per-system | - | - | coordinated across children | - | delegates |
 
 ¹ Datahike does not implement the `Watchable` protocol; commit notification is delivered through `yggdrasil.hooks/install-commit-hook!` (`d/listen` under the hood), a separate mechanism from the `Watchable` capability.
 
@@ -269,6 +271,9 @@ P2P version control with content-addressed commits on IPFS. Uses IPNS for branch
 - Manual merge: user provides merged data root CID
 
 **Requirements:** Running IPFS daemon (`ipfs daemon`)
+
+Before repository GC, ensure that live and retained commit CIDs, their parent
+commits, and their payload roots have recursive native pins. See [adapter GC behavior](docs/STORAGE_GC.md#adapter-behavior).
 
 **Use cases:**
 - Monthly dataset releases (DBpedia, Wikidata)
@@ -390,7 +395,9 @@ True COW filesystem branching using Btrfs subvolumes. Lower memory overhead than
 - Each branch is a writable Btrfs subvolume under `<base>/branches/<name>`
 - Commits are read-only snapshots (`-r` flag) under `<base>/snapshots/<branch>/<uuid>`
 - Commit metadata in `.yggdrasil/commits.edn` (EDN, since Btrfs has no user properties)
-- Automatic snapshot pruning when count exceeds `*max-snapshots*` (default 50)
+- Independent commit-time snapshot pruning when count exceeds `*max-snapshots*`
+  (default 50). To use coordinated retention, set `:max-snapshots 0` to disable
+  commit-time pruning. See [storage garbage collection](docs/STORAGE_GC.md).
 - Per-branch locking for concurrent safety
 
 **Key constraints:**
@@ -501,6 +508,100 @@ Wraps a Datahike connection, using its internal versioning system. Uses `d/liste
 ```
 
 Requires Datahike on the classpath.
+
+Storage GC defaults to an epoch cutoff to preserve history. The adapter pins
+externally retained commits during native collection, which is still subject to
+the writer's age floor. See [adapter GC behavior](docs/STORAGE_GC.md#adapter-behavior).
+
+### Geschichte Adapter
+
+Requires Geschichte and Datahike on the classpath. Logical Git refs and commits
+live inside an isolated, structurally shared Datahike workspace branch.
+The adapter requires Geschichte's checkpoint workspace API from commit
+`c3c8239f048b30e4cb56dbadf5d078999aba2de3` ([Geschichte #21](https://github.com/replikativ/geschichte/pull/21))
+or a release containing it. The test and Node aliases pin that public source
+revision until the corresponding release is available.
+
+```clojure
+(require '[yggdrasil.adapters.geschichte :as geschichte]
+         '[yggdrasil.protocols :as p])
+
+(def sys (geschichte/create conn {:system-name "knowledge"}))
+
+;; A logical Git commit: reconstruct its files/index in a private workspace.
+(def historical (p/overlay-at sys logical-commit-id))
+
+;; An exact physical checkpoint: includes dirty files, stage, refs, schema,
+;; history and other repository attributes as captured at that Datahike commit.
+(def exact
+  (p/overlay-at-checkpoint
+   sys {:version 1 :kind :datahike :commit datahike-commit-id
+        :source {:store store-uuid :repository repository-uuid}}))
+
+(geschichte/connection exact) ; private child connection
+(p/discard! exact)            ; release only its owned resources
+(p/discard! historical)
+```
+
+These origins are distinct. A logical commit overlay may retain other current
+database state; it does not promise a complete historical database. A checkpoint
+overlay starts a new physical branch directly from the exact stored Datahike
+record, without resetting or reconnecting the parent. No file bodies are copied
+up front. The new branch configuration is intentional; connections must preserve
+the checkpoint's source identity, schema, transaction counters and immutable
+secondary-generation addresses. Checkpoints with building secondary indices are
+refused, because Datahike deliberately drops their unfinished generations when
+branching. Missing or mismatched checkpoints never fall back to current state.
+
+Repository checkpoint resolution, named branch allocation and connected-child
+verification live in `geschichte.workspace`. The adapter delegates those steps
+and retains its existing native acquisition/cleanup owner. It records allocation
+ACK before connecting or verifying the child. Generic Yggdrasil dispatch checks
+capabilities, execution mode and bounded portable descriptor data; each adapter
+interprets its own descriptor fields. The Datahike/store/repository descriptor
+above belongs to Geschichte and is not required of other Yggdrasil systems.
+
+The closed descriptor is an identity assertion, not authorization or a GC lease.
+The caller must retain the source checkpoint before construction and retain the
+historical bytes for any promised execution/evidence lifetime. Keeping its UUID
+after discarding a workspace does not by itself preserve that evidence.
+
+`:checkpoint-overlay true` is a separate positive capability, accompanied by
+`:checkpoint-overlay-modes` (`#{:sync}` on JVM, `#{:async}` on CLJS for this
+adapter). Absent `:sync?` follows the platform default; an explicit unsupported
+or non-boolean mode refuses before source IO or allocation. Use the guarded
+`overlay-at-checkpoint` constructor rather than assuming every overlay adapter
+understands `:checkpoint`. It cannot be combined with `:snapshot`. Failed native
+allocation/connect acknowledgements retain the exact existing cleanup owner;
+callers must not guess-delete or automatically replay uncertain construction.
+
+For whole-plan preflight before allocating any child, use
+`supports-checkpoint-validation?` followed by `validate-checkpoint-origin!`.
+The support predicate checks only capabilities and the optional
+`CheckpointOriginValidator` protocol. The validator reads and verifies the
+source checkpoint and returns the original descriptor, directly on JVM or as
+CPS on CLJS, without allocating a branch, connection, cleanup owner or GC lease.
+Geschichte uses the same source checks for validation and construction, and
+construction repeats them: successful preflight is not a promise that a later
+unretained checkpoint will remain available. A capability advertisement without
+the validator protocol cannot satisfy this preflight.
+
+Child verification compares the constant number of primary index root addresses
+(or shared immutable root identity for an in-memory store), plus source metadata
+and secondary generations. It does not scan the whole database or read file
+bodies to establish the copied root.
+
+This fixes the **initial repository state**, not every input to a computation.
+Attached/global code roots, network access and remote workers need their own
+declared policies. The child remains writable. Merge still uses the checkpoint's
+logical Git HEAD as its base, not its Datahike commit ID; inherited dirty changes
+can enter a later child commit. Existing conflict handling and dirty-parent
+refusal remain in force. A checkpoint is not a claim that only post-checkpoint
+edits will be published, nor proof of which files an agent actually read.
+
+Geschichte storage GC preserves logical history and accepts only the epoch as
+`:remove-before`. It pins checkpoints for retained logical commits and reports
+reclaimed storage keys. See [adapter GC behavior](docs/STORAGE_GC.md#adapter-behavior).
 
 ### LakeFS Adapter
 
@@ -768,7 +869,7 @@ Both constructors accept `{:store-config …}` in their config map for persisten
 | Protocol operation | Strategy |
 |-------------------|----------|
 | `branches` | Intersection (only branches valid in ALL sub-systems) |
-| `gc-roots` | Union (any sub-system root is a composite root) |
+| `gc-roots` | The current composite snapshot ID. The sweep resolves retained composite IDs to each child's snapshot IDs. |
 | `conflicts` | Union (any sub-system conflict is a composite conflict) |
 | `snapshot-id` | Deterministic UUID from sorted `[system-id snapshot-id]` pairs |
 
@@ -843,13 +944,9 @@ Workspaces require an explicit persistence choice — there is no silent default
                            (:snapshot-id db-entry))]
     (d/q '[:find ?e ?v :where [?e :attr ?v]] db)))
 
-;; Hold refs to multiple branches (prevents GC)
+;; Hold a snapshot for a reader, then release it when finished
 (ws/hold-ref! w "my-repo/:feature" feature-sys)
-(ws/release-ref! w "my-repo/:feature")  ; allows GC
-
-;; Run garbage collection
-(ws/gc! w {:grace-period-ms (* 7 24 60 60 1000)  ; 7 days
-           :dry-run? true})                        ; preview first
+(ws/release-ref! w "my-repo/:feature")
 
 ;; Clean up
 (ws/unmanage! w "my-repo")
@@ -886,24 +983,22 @@ The `yggdrasil.registry` namespace maintains a persistent sorted-set (PSS) index
 
 **HLC monotonicity**: On restart, the workspace restores its HLC clock from the maximum persisted HLC in the registry. This ensures new entries are always strictly ordered after existing ones, even if the wall clock has regressed (NTP step-back, VM migration).
 
-**Flush semantics**: The registry is automatically flushed after each workspace mutation (add-system, commit, hold-ref, managed hook). This minimizes the crash window where data could be lost.
+The workspace flushes registry updates from system addition, coordinated
+commits, and managed hooks. Active workspace holds live in the registry instance
+and must be reacquired after restart if still needed.
 
 ### Garbage Collection
 
-The `yggdrasil.gc` namespace implements mark-and-sweep with a grace period:
+On the JVM, use `ws/gc!` to coordinate reclamation through a workspace registry
+or `gc/gc-sweep!` with an explicit registry and systems. The coordinator protects
+native roots, current holds, and recent observations. It waits for each adapter
+and retires registry entries after confirmed deletion or absence. For a system whose
+native roots cover all live references, use `gc/gc-system!`.
 
-1. **Mark**: Walk all systems' branch heads to compute the reachable set
-2. **Retain**: Keep snapshots within the retention window (default 7 days)
-3. **Sweep**: Delete unreachable, expired snapshots via each adapter's native GC
-
-Adapters implement the `GarbageCollectable` protocol:
-
-```clojure
-(p/gc-roots sys)               ; => #{"snap-3" "snap-5"} branch heads
-(p/gc-sweep! sys #{"snap-1"})  ; delete unreachable snapshots
-```
-
-Cross-system safety: a snapshot referenced by *any* system is never collected, even if unreachable in another system.
+Consume the returned CPS computation before closing any stores. The protocol's
+`p/gc-sweep!` takes additional snapshot IDs to retain. See the
+[storage garbage collection guide](docs/STORAGE_GC.md) for a dry-run example,
+adapter behavior, and report fields.
 
 ### Hooks
 
@@ -965,8 +1060,8 @@ src/yggdrasil/
   workspace.cljc       # Multi-system workspace with HLC coordination
   registry.cljc        # Snapshot registry (PSS index in konserve)
   storage.cljc         # IStorage for PSS B-tree nodes (any konserve backend)
-  gc.clj               # Coordinated cross-system garbage collection
-  hooks.clj            # Extension point for adapter-specific commit hooks
+  gc.cljc              # Coordinated and single-system garbage collection
+  hooks.cljc           # Extension point for adapter-specific commit hooks
   composite.cljc       # CompositeSystem — pullback over shared branch space
   adapters/
     git.clj            # Git adapter (worktree-based)
@@ -976,13 +1071,13 @@ src/yggdrasil/
     btrfs.clj          # Btrfs adapter
     overlayfs.clj      # OverlayFS + Bubblewrap adapter
     podman.clj         # Podman container adapter
-    datahike.clj       # Datahike adapter (with native d/listen hooks)
+    datahike.cljc      # Datahike adapter (with native commit hooks)
     lakefs.clj         # LakeFS adapter (object storage)
     dolt.clj           # Dolt adapter (SQL versioning)
 test/yggdrasil/
   workspace_test.clj   # Workspace coordination tests
   registry_test.clj    # Registry index tests
-  gc_test.clj          # GC integration tests
+  gc_test.cljc         # GC integration tests
   composite_test.clj   # CompositeSystem tests
   adapters/
     git_test.clj       # Git compliance tests

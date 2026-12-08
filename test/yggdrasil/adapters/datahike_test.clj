@@ -1300,3 +1300,27 @@
                             (p/merge! sys :two))))))
       (is (= #{"a" "b" "c"}
              (set (d/q '[:find [?id ...] :where [_ :note/id ?id] [(re-matches #"[abc]" ?id)]] @*conn*)))))))
+
+(deftest external-snapshot-pin-survives-history-truncation
+  (let [cfg {:store {:backend :file :id (random-uuid)
+                     :path (str (System/getProperty "java.io.tmpdir") "/ygg-pin-" (random-uuid))}
+             :writer {:backend :self :writer-ownership :exclusive}
+             :keep-history? true :schema-flexibility :read}]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)
+          sys (dha/create conn)]
+      (try
+        (d/transact conn [{:db/ident :note/number :db/valueType :db.type/long
+                           :db/cardinality :db.cardinality/one}])
+        (let [[old held head] (mapv (fn [n]
+                                      (d/transact conn [{:note/number n}])
+                                      (p/snapshot-id sys)) (range 3))
+              outcome (promise)]
+          ((p/gc-sweep! sys #{held} {:candidate-ids #{old} :remove-before (java.util.Date.)})
+           #(deliver outcome %) #(deliver outcome %))
+          (let [report (deref outcome 15000 ::timeout)]
+            (is (= #{old} (:deleted-snapshot-ids report)))
+            (is (nil? (p/snapshot-meta sys old)))
+            (is (some? (p/snapshot-meta sys held)))
+            (is (some? (p/snapshot-meta sys head)))))
+        (finally (d/release conn) (d/delete-database cfg))))))

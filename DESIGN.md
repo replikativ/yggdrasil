@@ -383,10 +383,20 @@ Spindel uses its signal graph (causal DAG of reactive computations) to determine
 
 ### Recovery Model
 
-Since CoW systems are append-only (old snapshots remain accessible):
+While the snapshots used for recovery are retained:
 - If system A commits but system B fails: read A's committed state, retry B
 - Or: point A's branch back to its previous snapshot (= undo)
 - This is **saga with CoW checkpoints** — simpler than traditional sagas because undo = branch reset
+
+### Storage reclamation
+
+The coordinator combines backend reachability with registry observations and
+explicit workspace holds. It checks admissions again immediately before each
+adapter sweep. The adapter retains the named external snapshots alongside its
+own roots, and the registry retires observations only after confirmed deletion.
+Each adapter completes independently. The admission boundary is local to one
+registry instance, so deployments sharing storage across registries need native
+retention or external exclusion. See [storage garbage collection](docs/STORAGE_GC.md).
 
 ---
 
