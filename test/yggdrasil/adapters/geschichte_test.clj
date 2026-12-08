@@ -735,23 +735,19 @@
             (try (is (= [:resolve :allocate :allocation-ack :connect :verify] @events))
                  (finally (p/discard! child)))))))))
 
-(deftest checkpoint-lost-allocation-ack-retains-its-exact-cleanup-owner
+(deftest checkpoint-lost-allocation-ack-disposes-the-allocated-branch
   (with-repo
     (fn [conn]
       (commit-file! conn "state.txt" "C1" "C1")
       (let [origin (physical-checkpoint @conn) before (physical-view conn)
+            branches (workspace/list conn)
             allocate versioning/branch! failure (ex-info "allocation reply lost" {})
             error (with-redefs [versioning/branch! (fn [& args] (apply allocate args) (throw failure))]
                     (try (p/overlay-at-checkpoint (gy/create conn) origin)
-                         (catch Throwable error error)))
-            owner (cleanup-test/owner-of error) resource (cleanup-test/state-of owner)]
-        (try
-          (is (identical? failure (ex-cause error)))
-          (is (= :canonical-open (:stage resource)))
-          (is (= :branch-allocation (:uncertain resource)))
-          (is (= #{(:branch resource)} (workspace/list conn)))
-          (is (= before (physical-view conn)))
-          (finally (cleanup-test/dispose-known! owner)))))))
+                         (catch Throwable error error)))]
+        (is (identical? failure error))
+        (is (= branches (workspace/list conn)))
+        (is (= before (physical-view conn)))))))
 
 (deftest checkpoint-lost-connect-ack-keeps-the-native-branch-and-connection
   (with-repo

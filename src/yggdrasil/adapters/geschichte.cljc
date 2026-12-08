@@ -338,7 +338,7 @@
                                  :cleanup (cleanup/info owner) :yggdrasil.adapters.datahike-cleanup/owner owner
                                  :cleanup-errors [cleanup-error]} error))
                 (throw error)))
-            (cleanup/construction-failed! owner error))))))))
+            (await (cleanup/construction-failed! owner error execution/default-opts)))))))))
 
 (defn- resolve-checkpoint-origin [parent conn checkpoint opts]
   (platform-async
@@ -358,7 +358,7 @@
 (defn- historical-overlay
   "Construct one owned physical workspace at a committed logical snapshot.
    Never check out or reset the source connection. Failed construction only
-   disposes resources whose allocation returned an acknowledgement."
+   disposes resources whose ownership has been established."
   [parent conn system-name {:keys [snapshot mode] :as opts}]
   (platform-async
    (when (or (nil? snapshot)
