@@ -722,12 +722,12 @@
 
 (defn test-gc-sweep [{:keys [create-system mutate commit close!] :as fix}]
   (when (gc-capable? fix)
-    (testing "gc-sweep! returns new system"
+    (testing "gc-sweep! accepts the current snapshot as a retained root"
       (let [sys (create-system)]
         (try
           (let [sys (-> sys mutate (commit "commit"))
-                result (p/gc-sweep! sys #{"nonexistent-id"})]
-            (is (some? result) "gc-sweep! should return a system"))
+                result (p/gc-sweep! sys #{(p/snapshot-id sys)})]
+            (is (some? result) "gc-sweep! should provide a report or an asynchronous computation"))
           (finally (close! sys)))))))
 
 ;; ============================================================

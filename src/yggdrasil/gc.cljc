@@ -17,7 +17,10 @@
    Each system runs its own internal GC (Btrfs prunes snapshots,
    Git runs git gc, etc.) but coordinates externally via the registry
    to prevent cross-system reference breakage."
-  (:require [yggdrasil.protocols :as p]
+  (:refer-clojure :exclude [await])
+  (:require [is.simm.partial-cps.core-async :as ca]
+            [yggdrasil.protocols :as p]
+            [yggdrasil.convergent.durable :as durable]
             [yggdrasil.registry :as reg]
             [yggdrasil.types :as t]
             #?(:clj  [is.simm.partial-cps.async :refer [async await]]
@@ -44,18 +47,12 @@
           (swap! reachable conj head))
         ;; Walk all branches
         (doseq [branch (p/branches sys)]
-          (try
-            (let [checked-out (p/checkout sys branch)
-                  head (p/snapshot-id checked-out)]
-              (when head
-                (swap! reachable conj head)
-                ;; Walk ancestors if Graphable
-                (when (satisfies? p/Graphable checked-out)
-                  (when-let [ancs (seq (p/ancestors checked-out head))]
-                    (swap! reachable into ancs)))))
-            (catch #?(:clj Exception :cljs :default) _
-              ;; Skip branches we can't checkout
-              nil)))))
+          (let [checked-out (p/checkout sys branch)
+                head (p/snapshot-id checked-out)]
+            (when head
+              (swap! reachable conj head)
+              (when (satisfies? p/Graphable checked-out)
+                (swap! reachable into (p/ancestors checked-out head))))))))
     @reachable))
 
 (defn compute-gc-roots
@@ -77,24 +74,55 @@
 ;; GC candidate selection
 ;; ============================================================
 
-(defn gc-candidates
-  "Find registry entries for snapshots that are:
-   1. Not in the reachable set
-   2. Older than the grace period
-
-   Returns seq of RegistryEntry."
+(defn- candidate-observations
   [registry reachable-set grace-period-ms]
-  (let [now (t/now-ms)
-        cutoff-hlc (t/->HLC (- now grace-period-ms) 0)
-        all (reg/all-entries registry)]
-    (->> all
-         (remove #(contains? reachable-set (:snapshot-id %)))
-         (filter #(neg? (t/hlc-compare (:hlc %) cutoff-hlc)))
-         vec)))
+  (let [{:keys [live removed]} (reg/gc-observations registry)
+        cutoff (t/->HLC (- (t/now-ms) grace-period-ms) 0)
+        recent? #(not (neg? (t/hlc-compare (:hlc %) cutoff)))
+        protected (into reachable-set (map second) (vals @(:pins registry)))
+        protected (into protected (comp (filter recent?) (map :snapshot-id)) live)
+        protected? #(contains? protected (:snapshot-id %))]
+    {:live (remove protected? live)
+     :released (remove #(or (protected? %) (recent? %)) removed)}))
+
+(defn gc-candidates
+  "Projected entries whose snapshots are unreachable, unpinned and old across
+   every observation."
+  [registry reachable-set grace-period-ms]
+  (vec (reg/project-entries (:live (candidate-observations registry reachable-set grace-period-ms)))))
 
 ;; ============================================================
 ;; GC execution
 ;; ============================================================
+
+(defn- adapter-sweep [system snapshot-ids opts]
+  (fn [complete _]
+    ;; Both callbacks complete the coordinator's per-system attempt. Processing
+    ;; either outcome through the success continuation resumes its sweep loop
+    ;; even when a native error arrives outside the CPS trampoline.
+    (let [failed #(complete {:error %})]
+      (try
+        ((ca/->cps (p/gc-sweep! system snapshot-ids opts))
+         (fn [report] (complete {:report report}))
+         failed)
+        (catch #?(:clj Throwable :cljs :default) e
+          (failed e))))))
+
+(defn- sweep-entries [registry system planned opts]
+  (async
+   (let [sid (p/system-id system)
+         {:keys [entries retained targets]} (reg/begin-sweep! registry sid (set planned) (p/gc-roots system))]
+     (try
+       (if (empty? targets)
+         {:swept [] :snapshots-deleted 0}
+         (let [result (await (adapter-sweep system retained (assoc opts :candidate-ids targets)))]
+           (if (contains? result :error)
+             result
+             (let [deleted (t/deleted-snapshot-ids (:report result))
+                   swept (filterv #(contains? deleted (:snapshot-id %)) entries)]
+               (reg/deregister-batch! registry swept)
+               {:swept swept :snapshots-deleted (count (filter #(contains? deleted %) targets))}))))
+       (finally (reg/end-sweep! registry sid))))))
 
 (defn gc-sweep!
   "Perform coordinated garbage collection.
@@ -102,7 +130,7 @@
    1. Compute reachable set from all systems
    2. Find candidates (unreachable + beyond grace period)
    3. Delegate to each system's GarbageCollectable.gc-sweep!
-   4. Only deregister after adapter confirms successful deletion
+   4. Only deregister entries whose snapshot the adapter reports deleted
    5. Sweep freed PSS B-tree nodes from registry storage
 
    opts:
@@ -110,7 +138,7 @@
      :dry-run?              - if true, return report without deleting
      :freed-grace-period-ms - grace period for freed B-tree nodes (default 1 hour)
 
-   Returns {:swept [RegistryEntry ...], :errors {system-id Exception ...},
+   Returns {:swept [RegistryEntry ...], :snapshots-deleted count, :errors {system-id Exception ...},
             :freed-nodes-swept count}"
   ([registry systems] (gc-sweep! registry systems {}))
   ([registry systems opts]
@@ -119,34 +147,32 @@
    ;; so the coordinator awaits it. Callers block at their OWN boundary.
    (let [opts (t/async-gc-opts "gc/gc-sweep!" opts)]
      (async
+      (durable/check-sweep-stores! (cons registry systems))
       (let [grace-ms (or (:grace-period-ms opts)
                          (* 7 24 60 60 1000))
-            reachable (compute-reachable-set systems)
-            candidates (gc-candidates registry reachable grace-ms)]
+            reachable (into (compute-reachable-set systems) (compute-gc-roots systems))
+            candidates (candidate-observations registry reachable grace-ms)]
         (if (:dry-run? opts)
-          {:swept [] :candidates candidates :reachable reachable
+          {:swept [] :snapshots-deleted 0 :candidates (vec (reg/project-entries (:live candidates)))
+           :released-candidates (vec (reg/project-entries (:released candidates))) :reachable reachable
            :errors {} :freed-nodes-swept 0}
-          (let [by-system (group-by :system-id candidates)
+          (let [by-system (group-by :system-id (concat (:live candidates) (:released candidates)))
+                deleted-count (atom 0)
                 swept (atom [])
                 errors (atom {})]
-            ;; For each system, delegate deletion then deregister
-            (doseq [[system-id entries] by-system]
-              (let [sys (first (filter #(= (p/system-id %) system-id) systems))]
-                (if (and sys (satisfies? p/GarbageCollectable sys))
-                  (let [snap-ids (set (map :snapshot-id entries))]
+            (loop [remaining (seq by-system)]
+              (when-let [[system-id entries] (first remaining)]
+                (when-let [sys (first (filter #(= (p/system-id %) system-id) systems))]
+                  (when (satisfies? p/GarbageCollectable sys)
                     (try
-                      ;; Step 1: adapter deletes native snapshots (forward opts so
-                      ;; per-adapter retention/grace/dry-run reach the leaf)
-                      (p/gc-sweep! sys snap-ids opts)
-                      ;; Step 2: only deregister after adapter confirms success
-                      (doseq [entry entries]
-                        (reg/deregister! registry entry))
-                      (swap! swept into entries)
-                      (catch #?(:clj Exception :cljs :default) e
-                        ;; Conservative: skip on failure — entries stay in registry
-                        (swap! errors assoc system-id e))))
-                  ;; System not GarbageCollectable — skip
-                  nil)))
+                      (let [result (await (sweep-entries registry sys entries opts))]
+                        (if (contains? result :error)
+                          (swap! errors assoc system-id (:error result))
+                          (do (swap! deleted-count + (:snapshots-deleted result))
+                              (swap! swept into (:swept result)))))
+                      (catch #?(:clj Throwable :cljs :default) e
+                        (swap! errors assoc system-id e)))))
+                (recur (next remaining))))
             ;; Flush registry changes
             (reg/flush! registry)
             ;; Reclaim superseded PSS B-tree nodes from the registry's own storage
@@ -154,6 +180,7 @@
             (let [freed-count (try (count (await (reg/gc! registry opts)))
                                    (catch #?(:clj Exception :cljs :default) _ 0))]
               {:swept @swept
+               :snapshots-deleted @deleted-count
                :errors @errors
                :freed-nodes-swept freed-count}))))))))
 
@@ -174,7 +201,7 @@
   ([registry systems opts]
    (let [grace-ms (or (:grace-period-ms opts)
                       (* 7 24 60 60 1000))
-         reachable (compute-reachable-set systems)
+         reachable (into (compute-reachable-set systems) (compute-gc-roots systems))
          candidates (gc-candidates registry reachable grace-ms)]
      {:reachable reachable
       :candidates candidates
@@ -199,8 +226,10 @@
      :grace-period-ms <ms>           — git: prune horizon (default git's 2 weeks)
      :dry-run?                       — report without deleting
 
-   Returns the adapter's reclamation report; a composite returns {system-id → report}.
-   (Per-snapshot adapters that need the candidate set must use gc-sweep! with a
-   registry instead.)"
+   Returns a CPS computation yielding the adapter's reclamation report. A
+   composite reports {system-id → report}.
+   Explicit snapshot-removal adapters receive their eligible IDs from coordinated GC."
   ([system] (gc-system! system {}))
-  ([system opts] (p/gc-sweep! system nil (t/async-gc-opts "gc/gc-system!" opts))))
+  ([system opts]
+   (let [opts (t/async-gc-opts "gc/gc-system!" opts)]
+     (async (await (ca/->cps (p/gc-sweep! system nil opts)))))))

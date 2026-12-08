@@ -165,6 +165,7 @@ This provides PSI guarantees across heterogeneous storage systems by:
 
 ### For Performance
 
-1. **Minimize snapshot lifetime**: Long-running snapshots may block garbage collection
+1. **Release snapshot holds when readers finish**. Active holds keep their
+   snapshots eligible for reads during [coordinated GC](STORAGE_GC.md#what-stays-live).
 2. **Merge frequently**: Reduces conflict scope and snapshot divergence
 3. **Use appropriate adapter**: Choose based on isolation requirements (see table above)

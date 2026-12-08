@@ -24,6 +24,7 @@
    (a) konserve-sync's incremental transport set and (b) the basis of the
    element-level join-delta. `ship!` is the store-to-store sync primitive; it
    copies only the nodes the destination is missing (incremental)."
+  (:refer-clojure :exclude [await])
   (:require [yggdrasil.kbridge :as kb]
             [konserve.utils :as ku]
             [yggdrasil.storage :as store]
@@ -396,6 +397,16 @@
    (async+sync (:sync? opts)
                (async (await (kb/k-assoc kv-store (head-key config branch) head opts))))))
 
+(defn head-address
+  "Public address of a branch's fused, legacy-addressed, or empty root."
+  [root storage comparator opts]
+  (async+sync (:sync? opts)
+              (async
+               (cond
+                 (node? root) (store/node-address root)
+                 (some? root) root
+                 :else (await (store-set! (empty-set storage comparator) storage opts))))))
+
 (defn head-roots
   "The walkable PSS root value(s) carried by a head value — half-aware: a single-root head
    ({:root …}) yields one, a two-half head ({:adds :removals}) yields both; nils dropped.
@@ -674,6 +685,42 @@
   [obj]
   (try (pss-fress/node->map obj) (catch #?(:clj Exception :cljs :default) _ nil)))
 
+(defn retained-snapshots
+  "Resolve every external handle before sweeping. Different CRDTs use
+   different objects as snapshot handles even on the same physical store."
+  [kv-store ids valid? opts]
+  (async
+   (loop [remaining (seq ids) snapshots {}]
+     (if remaining
+       (let [id (first remaining)
+             addr (parse-uuid (str id))
+             record (when addr (await (kb/k-get kv-store addr opts)))]
+         (when-not (and record (valid? record))
+           (throw (ex-info "Unknown or invalid retained snapshot" {:snapshot-id id})))
+         (recur (next remaining) (assoc snapshots addr record)))
+       snapshots))))
+
+(defn retained-crdt-mark
+  "Workspace history observations name DAG commits. Frozen snapshots name
+   either a PSS root or a two-half snapshot record. Mark both representations."
+  [kv-store ids two-half? opts]
+  (async
+   (let [commit? #(and (map? %) (contains? % :root) (vector? (:parents %)))
+         snapshot? (if two-half? #(and (:adds %) (:removals %)) node->map-or-nil)
+         records (await (retained-snapshots kv-store ids #(or (commit? %) (snapshot? %)) opts))
+         commits (for [[id record] records :when (commit? record)] id)
+         snapshots (remove (comp commit? val) records)
+         handles (for [id commits
+                       :let [root (:root (get records id))]
+                       :when (map? root)]
+                   (let [[a r] (commit-root-addresses root)]
+                     (hasch/uuid {:adds a :removals r})))
+         roots (if two-half?
+                 (mapcat (comp (juxt :adds :removals) val) snapshots)
+                 (map key snapshots))]
+     {:roots (into (set roots) (await (commit-reachable-roots kv-store nil commits nil nil opts)))
+      :keys (into (into (set (keys records)) handles) (await (commit-reachable-keys kv-store commits opts)))})))
+
 (defn- follow-addresses
   "Addresses to visit next from a k-get'd store object `obj`: structural PSS children
    (`:addresses`) PLUS the content-address keys of any `HashRef`s in its elements (`:keys`
@@ -816,6 +863,23 @@
 ;; below bounds that: a node written after the cutoff is kept, so a deref'd value
 ;; is drainable for ≥ the window (epoch default ⇒ keep everything ⇒ safe).
 
+(defn check-sweep-stores!
+  "Independent mark-and-sweep operations must own disjoint stores. The
+   composite performs one union mark for the children sharing its index store."
+  [owners]
+  (let [stores (keep :kv-store owners)]
+    (when-not (= (count stores) (count (set stores)))
+      (throw (ex-info "Independent GC roots share a store; sweep through its owning composite"
+                      {:type ::shared-gc-store})))))
+
+(defn sweep-window
+  "Freeze the physical cutoff before marking. A future history cutoff cannot
+   authorize deleting values a writer materializes during the mark."
+  [opts]
+  (let [requested (t/gc-cutoff opts)
+        start (ku/now)]
+    (assoc opts :remove-before (if (< (inst-ms requested) (inst-ms start)) requested start))))
+
 (defn gc!
   "Reclaim unreferenced PSS nodes by mark-and-sweep, mirroring datahike's
    `gc-storage!`:
@@ -841,7 +905,7 @@
    (let [opts (t/async-gc-opts "durable/gc!" opts)]
      (async+sync (:sync? opts)
                  (async
-                  (let [before (t/gc-cutoff opts)
+                  (let [before (:remove-before (sweep-window opts))
                       ;; A SHARED-store composite sweeps ONCE over the UNION of every
                       ;; sub's roots (a per-sub gc! would delete siblings, unreachable
                       ;; from one sub's roots) and passes `:spare-keys` = all the extra
@@ -856,7 +920,10 @@
                                       (recur (next rs)
                                              (into acc (await (reachable-of kv-store (first rs) opts))))
                                       acc))]
-                    (await (ca/chan->cps (kgc/sweep! kv-store reachable before)))))))))
+                    (cond
+                      (::mark-only? opts) reachable
+                      (:dry-run? opts) #{}
+                      :else (await (ca/chan->cps (kgc/sweep! kv-store reachable before))))))))))
 
 ;; ============================================================
 ;; Two-half CRDT shared logic (OR-Set / 2P-Set / OR-Map)
@@ -1050,26 +1117,24 @@
   ;; `opts` carries BOTH the runtime mode (`:sync?`) AND any GC window
   ;; (`:remove-before`/`:grace-period-ms`) — the record no longer stamps a mode, so
   ;; the caller's per-op opts is the single source.
-  [{:keys [kv-store storage config] :as this} snapshot-ids opts]
-  (let [opts (t/async-gc-opts "durable/two-half-gc-sweep!" opts)]
+  [{:keys [kv-store storage config comparator] :as this} snapshot-ids opts]
+  (let [opts (sweep-window (t/async-gc-opts "durable/two-half-gc-sweep!" opts))]
     (async+sync (:sync? opts)
                 (async
                  (await (two-half-flush! this opts))
-                 (let [commit-addrs (map #(parse-uuid (str %)) snapshot-ids)
-                       retain-roots (loop [cs (seq commit-addrs) acc []]
-                                      (if cs
-                                        (let [c (await (read-commit kv-store (first cs) opts))]
-                                          (recur (next cs) (conj acc (:adds c) (:removals c))))
-                                        acc))
+                 (let [branches (await (load-branches kv-store config opts))
+                       held (await (retained-crdt-mark kv-store snapshot-ids true opts))
                        ;; enumerate EVERY branch's head (both halves + tip) — else GC sweeps a
                        ;; sibling branch's live nodes.
-                       branches (await (load-branches kv-store config opts))
-                       {:keys [roots tips]}
-                       (loop [bs (seq branches) roots [] tips []]
-                         (if bs
-                           (let [h (await (load-head kv-store (first bs) config opts))]
-                             (recur (next bs) (into roots (head-roots h)) (conj tips (:commit h))))
-                           {:roots roots :tips tips}))
+                       {:keys [roots tips handles]}
+                       (loop [bs (seq branches) roots [] tips [] handles #{}]
+                         (if-let [branch (first bs)]
+                           (let [h (await (load-head kv-store branch config opts))
+                                 a (await (head-address (:adds h) storage comparator opts))
+                                 r (await (head-address (:removals h) storage comparator opts))]
+                             (recur (next bs) (into roots (head-roots h)) (conj tips (:commit h))
+                                    (conj handles a r (hasch/uuid {:adds a :removals r}))))
+                           {:roots roots :tips tips :handles handles}))
                        ;; datahike-style retention of historical commit root trees (both halves)
                        ;; within the window (epoch cutoff ⇒ keep all → reclaim nothing).
                        commit-roots (await (commit-reachable-roots kv-store storage tips
@@ -1078,8 +1143,8 @@
                        ;; from a deleted branch fall out of the whitelist → reclaimable.
                        commit-keys  (await (commit-reachable-keys kv-store tips opts))]
                    (await (gc! kv-store roots config
-                               (merge opts {:retain-roots (into (vec retain-roots) commit-roots)
-                                            :retain-keys (into (vec commit-addrs) commit-keys)
+                               (merge opts {:retain-roots (into (:roots held) commit-roots)
+                                            :retain-keys (into (into handles (:keys held)) commit-keys)
                                             :spare-keys (head-cell-keys config branches)}))))))))
 
 (defn two-half-open

@@ -3,6 +3,34 @@
 All notable changes to yggdrasil are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/); versions are `0.MINOR.<commit-count>`.
 
+## [0.4.54]
+
+### Changed
+
+- **Breaking for adapter authors and direct protocol callers:** the second
+  argument of `GarbageCollectable/gc-sweep!` is now `retain-ids`, the snapshots
+  to keep (`nil` means no external pins). The candidate snapshots to delete,
+  which this argument used to carry, move to the `:candidate-ids` option.
+  Callers of `gc/gc-sweep!` and `gc/gc-system!` are unaffected.
+- The `Registry` record has two new fields, `sweeps` and `pins`. Create
+  registries with the registry constructor rather than `->Registry`.
+- New registry operations `pin!`, `unpin!`, `begin-sweep!` and `end-sweep!`.
+  The `gc-sweep!` report gains a `:snapshots-deleted` count.
+
+### Fixed
+
+- Coordinated storage GC protects external snapshot roots, active workspace
+  holds, and registry observations admitted before marking. It waits for each
+  adapter, continues after delayed adapter errors, and retires registry
+  observations only after confirmed deletion.
+- Geschichte reports the number of storage keys actually reclaimed by a
+  completed sweep.
+
+### Documentation
+
+- Added the [storage garbage collection guide](docs/STORAGE_GC.md) with caller
+  responsibilities, adapter policies, and report fields.
+
 ## [0.3] — convergent CRDTs + cross-platform
 
 The headline of 0.3 is a **convergent CRDT catalog** that runs on the JVM *and*

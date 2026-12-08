@@ -479,9 +479,9 @@
       (set (vals branches-map))))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this _snapshot-ids _opts]
-    ;; No-op: LakeFS manages GC server-side via retention policies
-    this))
+  (gc-sweep! [_ _retain-ids _opts]
+    ;; Retention is managed server-side.
+    {:deleted-snapshot-ids #{}}))
 
 ;; ============================================================
 ;; Factory functions

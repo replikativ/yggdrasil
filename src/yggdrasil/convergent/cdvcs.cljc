@@ -34,7 +34,7 @@
    **Runtime mode**: the record does NOT carry an execution mode — each op takes an
    OPTIONAL trailing `opts` ({:sync?}, default `c/default-opts`: sync on JVM, CPS on
    cljs)."
-  (:refer-clojure :exclude [merge])
+  (:refer-clojure :exclude [await merge])
   (:require [yggdrasil.protocols :as p]
             [yggdrasil.types :as t]
             [yggdrasil.convergent :as c]
@@ -390,7 +390,7 @@
   ;; gc-opts carries the GC window. GC is async-only — coerce to `:sync? false`
   ;; (throws on explicit `:sync? true`) so the mode threads downstream (flush!/d/gc!).
   (gc-sweep! [this snapshot-ids gc-opts]
-    (let [gc-opts (clojure.core/merge c/default-opts (t/async-gc-opts "cdvcs/gc-sweep!" gc-opts))]   ; `merge` is the CDVCS verb here
+    (let [gc-opts (clojure.core/merge c/default-opts (d/sweep-window (t/async-gc-opts "cdvcs/gc-sweep!" gc-opts)))]   ; `merge` is the CDVCS verb here
       (async+sync (:sync? gc-opts)
                   (async
                    (await (flush! this gc-opts))
@@ -398,19 +398,17 @@
                  ;; retained snapshot's graph root — the commit values ride INSIDE
                  ;; those nodes, no separate blobs) ∪ the snapshot blobs ∪ the pointer
                  ;; cells. The cutoff rides in `gc-opts`.
-                   (let [snap-addrs (mapv #(parse-uuid (str %)) snapshot-ids)
-                         snap-roots (loop [as (seq snap-addrs) roots []]
-                                      (if as
-                                        (let [snap (await (d/read-commit kv-store (first as) gc-opts))]
-                                          (recur (next as) (conj roots (:graph snap))))
-                                        roots))
-                         ;; EXPORT: materialize the live graph root so GC retains it.
-                         graph-root (await (d/materialize-root! graph storage gc-opts))]
+                   (let [graph-root (await (d/materialize-root! graph storage gc-opts))
+                         live (await (d/store-commit! kv-store {:graph graph-root
+                                                                :heads (:heads state)
+                                                                :version (:version state)} gc-opts))
+                         retained (await (d/retained-snapshots kv-store snapshot-ids :graph gc-opts))
+                         snap-roots (map :graph (vals retained))]
                      (await (d/gc! kv-store (cons graph-root snap-roots) (head-config config)
                                    (clojure.core/merge gc-opts
                                                        {:spare-keys (conj (vec (d/head-cell-keys (head-config config) #{:main}))
                                                                           (sk config))
-                                                        :retain-keys (vec snap-addrs)})))))))))
+                                                        :retain-keys (conj (vec (keys retained)) live)})))))))))
 
 (defn flush!
   "Persist the graph PSS (convergent roots write) + the {:heads :version} cache cell.
