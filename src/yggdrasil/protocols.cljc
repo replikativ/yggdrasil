@@ -292,14 +292,15 @@
 
   (gc-roots [this]
     "Return set of snapshot-ids that are live roots (branch heads, etc.).
-     These snapshots and their ancestors will not be collected.")
+     These snapshots are retained. Adapter history cutoffs may remove ancestors.")
 
   (gc-sweep! [this retain-ids] [this retain-ids opts]
     "Retain every snapshot in retain-ids and all storage needed to reopen it,
      in addition to native roots. nil means no external pins. Reject before
      deletion if the adapter cannot honor a pin. :candidate-ids bounds named
      snapshot removals in coordinated GC. Report confirmed deletions in
-     :deleted-snapshot-ids. Durable CRDTs return the set of deleted storage
+     :deleted-snapshot-ids and verified prior absences in
+     :already-absent-snapshot-ids. Durable CRDTs return the set of deleted storage
      keys (snapshot handles have UUID keys). Native GC may reclaim less than
      requested. A composite reports per-system results.
      Asynchronous implementations return a partial-CPS computation. The public

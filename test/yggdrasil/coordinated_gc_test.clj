@@ -1,6 +1,7 @@
 (ns yggdrasil.coordinated-gc-test
   (:require [clojure.test :refer [deftest is testing]]
             [konserve.core :as k]
+            [yggdrasil.composite :as comp]
             [yggdrasil.convergent.cdvcs :as cd]
             [yggdrasil.convergent.gset :as g]
             [yggdrasil.convergent.ormap :as m]
@@ -58,9 +59,9 @@
           ;; Add a younger observation with the same stable identity after planning.
           (let [begin reg/begin-sweep!
                 report (with-redefs [reg/begin-sweep!
-                                     (fn [r system planned roots]
+                                     (fn [r system planned roots child-ids]
                                        (reg/register! r (entry late (t/now-ms)))
-                                       (begin r system planned roots))]
+                                       (begin r system planned roots child-ids))]
                          (collect (gc/gc-sweep! registry [current] opts)))
                 remaining (into #{} (map :key) (k/keys (:kv-store current) {:sync? true}))]
             (is (= {} (:errors report)))
@@ -113,3 +114,93 @@
           (is (= [candidate] (mapv :snapshot-id (:swept report))))
           (is (= #{:old :held} (p/as-of head held))))
         (finally (ws/close! workspace))))))
+
+(deftest composite-sweep-retains-child-holds-and-observations
+  (doseq [colocated? [false true]]
+    (testing (if colocated? "co-located child" "adopted child")
+      (let [sid "child"
+            initial (if colocated?
+                      (comp/composite [(fn [kv-store opts]
+                                         (g/conj (g/gset sid {:kv-store kv-store :cell-ns sid} opts) :initial))]
+                                      {:store-config (file-cfg)})
+                      (comp/composite [(g/conj (g/gset sid {:store-config (file-cfg)}) :initial)]))
+            obsolete (p/snapshot-id initial)
+            held-comp (comp/update-subsystem initial sid #(g/conj % :held))
+            held (comp/get-subsystem held-comp sid)
+            held-id (p/snapshot-id held)
+            observed-comp (comp/update-subsystem held-comp sid #(g/conj % :observed))
+            observed-id (p/snapshot-id (comp/get-subsystem observed-comp sid))
+            current (comp/update-subsystem observed-comp sid #(g/conj % :current))
+            child (comp/get-subsystem current sid)
+            workspace (ws/create-workspace)
+            registry (:registry workspace)
+            entry #(t/->RegistryEntry %1 %2 "main" (t/->HLC 0 0) nil nil nil)
+            opts {:grace-period-ms 0 :remove-before (java.util.Date. Long/MAX_VALUE)}]
+        (try
+          (reset! (:hlc-atom workspace) (t/->HLC 0 0))
+          (ws/hold-ref! workspace :reader held)
+          (when colocated?
+            ;; Exercise the pin independently of its live observation.
+            (reg/deregister-batch! registry (reg/snapshot-refs registry held-id)))
+          (ws/add-system! workspace current)
+          (reg/register! registry (entry obsolete (p/system-id current)))
+          (reg/register! registry (entry observed-id sid))
+          (let [begin reg/begin-sweep!
+                report (with-redefs [reg/begin-sweep!
+                                     (fn [& args]
+                                       (let [sweep (apply begin args)
+                                             unmarked (entry "unmarked" sid)]
+                                         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not marked"
+                                                               (reg/register! registry unmarked)))
+                                         sweep))]
+                         (collect (ws/gc! workspace opts)))]
+            (is (= {} (:errors report)))
+            (is (= [obsolete] (mapv :snapshot-id (:swept report))))
+            (is (= 1 (:snapshots-deleted report)))
+            (doseq [id [held-id observed-id]]
+              (is (some? (k/get (:kv-store child) (parse-uuid id) nil {:sync? true}))))
+            (is (= #{:initial :held} (p/as-of child held-id)))
+            (is (= #{:initial :held :observed} (p/as-of child observed-id))))
+          (finally
+            (ws/close! workspace)
+            (comp/close! current)))))))
+
+(deftest coordinated-sweep-rejects-reopened-file-store
+  (let [config (file-cfg)
+        old (g/conj (g/gset "a" {:cell-ns "a" :store-config config}) :old)
+        old-id (p/snapshot-id old)
+        current (g/conj old :current)
+        reopened (assoc config :id (random-uuid) :path (str (:path config) "/."))
+        other (g/conj (g/gset "b" {:cell-ns "b" :store-config reopened}) :live)
+        other-id (p/snapshot-id other)
+        registry (reg/create-registry)]
+    (try
+      (is (not= (:kv-store current) (:kv-store other)))
+      (reg/register! registry (t/->RegistryEntry old-id "a" :main (t/->HLC 0 0) nil nil nil))
+      (doseq [systems [[current other]
+                       [current (comp/composite [other])]
+                       [(comp/composite [current other])]]]
+        (let [report (collect (gc/gc-sweep! registry systems {:grace-period-ms 0}))]
+          (is (= :yggdrasil.convergent.durable/shared-gc-store (:type (ex-data report))))))
+      (is (some? (k/get (:kv-store current) (parse-uuid old-id) nil {:sync? true})))
+      (is (some? (k/get (:kv-store other) (parse-uuid other-id) nil {:sync? true})))
+      (finally (reg/close! registry)))))
+
+(deftest coordinated-sweep-after-composite-checkout
+  (let [old (g/conj (g/gset "child" {:store-config (file-cfg)}) :old)
+        obsolete-comp (comp/composite [old])
+        obsolete (p/snapshot-id obsolete-comp)
+        main (comp/update-subsystem obsolete-comp "child" #(g/conj % :main))
+        branched (p/branch! main :feature)
+        _ (comp/update-subsystem (p/checkout branched :feature) "child" #(g/conj % :feature))
+        checkout (p/checkout main :feature)
+        current-id (p/snapshot-id checkout)
+        registry (reg/create-registry)]
+    (try
+      (is (nil? (p/snapshot-meta checkout current-id)))
+      (reg/register! registry (t/->RegistryEntry obsolete (p/system-id checkout) :main (t/->HLC 0 0) nil nil nil))
+      (let [report (collect (gc/gc-sweep! registry [checkout] {:grace-period-ms 0}))]
+        (is (= {} (:errors report)))
+        (is (= [obsolete] (mapv :snapshot-id (:swept report))))
+        (is (= #{:old :main :feature} (g/elements (comp/get-subsystem checkout "child")))))
+      (finally (reg/close! registry)))))

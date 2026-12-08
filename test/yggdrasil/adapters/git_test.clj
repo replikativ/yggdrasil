@@ -4,7 +4,10 @@
             [yggdrasil.adapters.git :as git]
             [yggdrasil.compliance :as compliance]
             [yggdrasil.convergent.overlay :as ovl]
-            [yggdrasil.protocols :as p])
+            [yggdrasil.gc :as gc]
+            [yggdrasil.protocols :as p]
+            [yggdrasil.registry :as reg]
+            [yggdrasil.types :as t])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -99,6 +102,43 @@
         (is (not (exists? released)))
         (is (empty? (:deleted-snapshot-ids (p/gc-sweep! sys #{held} opts)))))
       (finally (close! sys)))))
+
+(deftest coordinated-git-sweep-retires-already-absent-candidate
+  (let [{:keys [create-system close!]} (make-fixture)
+        sys (create-system)
+        dir (:repo-path sys)
+        registry (reg/create-registry)]
+    (try
+      (git-cmd dir "commit" "--allow-empty" "-m" "head")
+      (let [tree (git-cmd dir "rev-parse" "HEAD^{tree}")
+            candidate (git-cmd dir "commit-tree" tree "-m" "unreachable")
+            entry (t/->RegistryEntry candidate (p/system-id sys) :main (t/->HLC 0 0) nil nil nil)
+            sweep (fn []
+                    (let [result (promise)]
+                      ((gc/gc-sweep! registry [sys] {:grace-period-ms 0})
+                       #(deliver result %) #(deliver result %))
+                      (deref result 10000 ::timeout)))
+            git-command @#'git/git
+            count-calls (atom 0)
+            error (ex-info "Unable to count objects after GC" {})]
+        (reg/register! registry entry)
+        (let [report (with-redefs-fn {#'git/git (fn [repo command & args]
+                                                 (if (and (= command "count-objects")
+                                                          (= 2 (swap! count-calls inc)))
+                                                   (throw error)
+                                                   (apply git-command repo command args)))}
+                       sweep)]
+          (is (= {(p/system-id sys) error} (:errors report)))
+          (is (= 1 (count (reg/snapshot-refs registry candidate))))
+          (is (not (zero? (:exit (clojure.java.shell/sh "git" "-C" dir "cat-file" "-e" candidate))))))
+        (let [report (sweep)]
+          (is (= {} (:errors report)))
+          (is (= [entry] (:swept report)))
+          (is (= 0 (:snapshots-deleted report)))
+          (is (empty? (reg/snapshot-refs registry candidate)))))
+      (finally
+        (reg/close! registry)
+        (close! sys)))))
 
 ;; ============================================================
 ;; Individual test groups (for targeted debugging)

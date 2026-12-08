@@ -88,19 +88,21 @@
 ;; Composite snapshot-id (async+sync — awaits each sub's snapshot-id)
 ;; ============================================================
 
-(defn- composite-snapshot-id
-  "Deterministic UUID from sorted [system-id snapshot-id] pairs. Same combination
-   of sub-system states always yields the same ID. (async+sync — sub snapshot-id
-   is async on cljs.)"
+(defn- snapshot-pairs
   [systems opts]
   (async+sync (:sync? opts)
               (async
-               (let [pairs (loop [ss (sort-by key systems) acc []]
-                             (if (seq ss)
-                               (let [[sid sys] (first ss)]
-                                 (recur (rest ss) (conj acc [sid (await (p/snapshot-id sys))])))
-                               acc))]
-                 (str (hasch/uuid (pr-str pairs)))))))
+               (loop [ss (seq (sort-by key systems)) pairs []]
+                 (if-let [[sid sys] (first ss)]
+                   (recur (next ss) (conj pairs [sid (await (p/snapshot-id sys))]))
+                   pairs)))))
+
+(defn- snapshot-pairs-id [pairs]
+  (str (hasch/uuid (pr-str pairs))))
+
+(defn- composite-snapshot-id [systems opts]
+  (async+sync (:sync? opts)
+              (async (snapshot-pairs-id (await (snapshot-pairs systems opts))))))
 
 ;; ============================================================
 ;; Capability intersection
@@ -208,11 +210,19 @@
   [kv-store sys]
   (boolean (and kv-store (identical? kv-store (:kv-store sys)) (get-in sys [:config :cell-ns]))))
 
-(defn- child-snapshots [index-atom ids]
-  (mapv (fn [id]
-          (or (resolve-sub-snapshots index-atom id)
-              (throw (ex-info "Unknown composite snapshot" {:snapshot-id id}))))
-        ids))
+(defn- child-snapshots [systems index-atom ids]
+  (async
+   (let [indexed (mapv #(resolve-sub-snapshots index-atom %) ids)]
+     (if (every? some? indexed)
+       indexed
+       (let [pairs (await (ca/->cps (snapshot-pairs systems c/default-opts)))
+             current-id (snapshot-pairs-id pairs)
+             current (into {} pairs)]
+         (mapv (fn [id resolved]
+                 (or resolved
+                     (when (= current-id (str id)) current)
+                     (throw (ex-info "Unknown composite snapshot" {:snapshot-id id}))))
+               ids indexed))))))
 
 (defn- unified-gc!
   "Mark each co-located CRDT using its own snapshot representation. Sweep their
@@ -223,13 +233,18 @@
    (let [root (await (kb/k-get kv-store composite-root-key opts))
          marked (loop [subs (seq systems) keys #{composite-subs-key}]
                   (if-let [[sid sys] (first subs)]
-                    (let [pins (into #{} (keep #(get % sid)) retained)
-                          reachable (await (p/gc-sweep! sys pins (assoc opts ::d/mark-only? true)))]
+                    (let [reachable (await (p/gc-sweep! sys (get retained sid) (assoc opts ::d/mark-only? true)))]
                       (recur (next subs) (into keys reachable)))
                     keys))]
      {:deleted (await (d/gc! kv-store [root]
                              {:roots-key composite-root-key :freed-key composite-freed-key}
                              (assoc opts :spare-keys marked)))})))
+
+(defn- affected-candidates [candidates child-ids]
+  (into #{} (for [[id entry] candidates
+                  :when (some (fn [[sid snap]] (contains? (get child-ids sid) snap))
+                              (:sub-snapshots entry))]
+              id)))
 
 ;; ============================================================
 ;; CompositeOverlay — the composite's isolated workspace
@@ -295,6 +310,8 @@
 ;; ============================================================
 ;; CompositeSystem (fiber product / pullback)
 ;; ============================================================
+
+(declare sweep-store-owners)
 
 (defrecord CompositeSystem
            [systems              ;; {system-id → system}
@@ -539,27 +556,29 @@
 
   p/GarbageCollectable
   (gc-roots [this]
-    ;; Composite IDs resolve through the index. Child IDs belong to the child.
+    ;; Child IDs belong to the child. The current tuple may precede indexing.
     (async+sync (:sync? c/default-opts)
                 (async #{(await (p/snapshot-id this))})))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [_ retain-ids opts]
+  (gc-sweep! [this retain-ids opts]
     (let [opts (t/async-gc-opts "composite/gc-sweep!" opts)
-          retained (child-snapshots index-atom retain-ids)
           candidates (select-keys @index-atom (:candidate-ids opts))
           by-store (group-by (fn [[_ sys]] (colocated? kv-store sys)) systems)]
       (async
-       (d/check-sweep-stores! (cons {:kv-store kv-store} (map val (get by-store false))))
-       (let [shared (get by-store true)
+       (d/check-sweep-stores! (sweep-store-owners this))
+       (let [retained (await (child-snapshots systems index-atom retain-ids))
+             child-roots (::retained-children opts)
+             retained-by-child (into {} (for [sid (keys systems)]
+                                          [sid (into (get child-roots sid #{}) (keep #(get % sid)) retained)]))
+             shared (get by-store true)
              shared-report (when (seq shared)
-                             (await (unified-gc! kv-store storage index-atom shared retained (d/sweep-window opts))))
+                             (await (unified-gc! kv-store storage index-atom shared retained-by-child (d/sweep-window opts))))
              reports (loop [subs (seq (get by-store false)) reports {}]
                        (if-let [[sid sys] (first subs)]
-                         (let [pins (into #{} (keep #(get % sid)) retained)
-                               targets (into #{} (keep #(get (:sub-snapshots %) sid)) (vals candidates))
+                         (let [targets (into #{} (keep #(get (:sub-snapshots %) sid)) (vals candidates))
                                child-opts (cond-> opts (:candidate-ids opts) (assoc :candidate-ids targets))
-                               report (await (ca/->cps (p/gc-sweep! sys pins child-opts)))]
+                               report (await (ca/->cps (p/gc-sweep! sys (get retained-by-child sid) child-opts)))]
                            (recur (next subs) (assoc reports sid report)))
                          reports))
              result (merge reports shared-report)]
@@ -568,12 +587,14 @@
                                     [sid (t/deleted-snapshot-ids
                                           (if (colocated? kv-store sys)
                                             (:deleted shared-report)
-                                            (get reports sid)))]))]
+                                            (get reports sid)))]))
+                 already-absent (into {} (map (fn [[sid report]] [sid (:already-absent-snapshot-ids report)]))
+                                      reports)
+                 deleted-ids (affected-candidates candidates deleted)]
              (assoc result :deleted-snapshot-ids
-                    (into #{} (for [[id entry] candidates
-                                    :when (some (fn [[sid snap]] (contains? (get deleted sid) snap))
-                                                (:sub-snapshots entry))]
-                                id))))
+                    deleted-ids
+                    :already-absent-snapshot-ids
+                    (set/difference (affected-candidates candidates already-absent) deleted-ids)))
            result)))))
 
   p/Overlayable
@@ -585,6 +606,16 @@
     (->CompositeOverlay this
                         (reduce-kv (fn [acc sid sys] (assoc acc sid (p/overlay sys o))) {} systems)
                         (or (:mode o) :frozen))))
+
+(defn ^:no-doc sweep-store-owners [system]
+  (cons system
+        (when (instance? CompositeSystem system)
+          (mapcat sweep-store-owners
+                  (remove #(colocated? (:kv-store system) %) (vals (:systems system)))))))
+
+(defn ^:no-doc sweep-child-ids [system]
+  (map p/system-id
+       (rest (tree-seq #(instance? CompositeSystem %) (comp vals :systems) system))))
 
 ;; ============================================================
 ;; Lifecycle

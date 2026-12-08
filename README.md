@@ -989,10 +989,10 @@ and must be reacquired after restart if still needed.
 
 ### Garbage Collection
 
-Use `ws/gc!` on the JVM to coordinate reclamation through a workspace registry,
+On the JVM, use `ws/gc!` to coordinate reclamation through a workspace registry
 or `gc/gc-sweep!` with an explicit registry and systems. The coordinator protects
 native roots, current holds, and recent observations. It waits for each adapter
-and retires registry entries only after confirmed deletion. For a system whose
+and retires registry entries after confirmed deletion or absence. For a system whose
 native roots cover all live references, use `gc/gc-system!`.
 
 Consume the returned CPS computation before closing any stores. The protocol's

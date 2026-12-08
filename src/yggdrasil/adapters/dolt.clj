@@ -395,14 +395,17 @@
     (if (:dry-run? opts)
       {:deleted-snapshot-ids #{}}
       (let [tags (atom [])
-            candidates (filterv #(stored-commit? repo-path %) (:candidate-ids opts))]
+            targets (into #{} (filter #(and (string? %) (re-matches #"[0-9a-v]{32}" %))) (:candidate-ids opts))
+            candidates (into #{} (filter #(stored-commit? repo-path %)) targets)]
         (try
           (doseq [id retain-ids]
             (let [tag (str "yggdrasil-gc-" (random-uuid))]
               (dolt repo-path "tag" tag id)
               (swap! tags conj tag)))
           (dolt repo-path "gc")
-          {:deleted-snapshot-ids (into #{} (remove #(stored-commit? repo-path %)) candidates)}
+          (let [missing (into #{} (remove #(stored-commit? repo-path %)) targets)]
+            {:deleted-snapshot-ids (set/intersection missing candidates)
+             :already-absent-snapshot-ids (set/difference missing candidates)})
           (finally
             (doseq [tag @tags] (dolt repo-path "tag" "-d" tag))))))))
 
