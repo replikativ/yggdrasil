@@ -498,16 +498,26 @@
            set)))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [this snapshot-ids _opts]
-    ;; Unpin CIDs and run repo GC to reclaim storage
-    (doseq [cid snapshot-ids]
-      (try
-        (ipfs "pin" "rm" (str cid))
-        (catch Exception _)))
-    (try
-      (ipfs "repo" "gc")
-      (catch Exception _))
-    this)
+  (gc-sweep! [this retain-ids opts]
+    (if (:dry-run? opts)
+      {:deleted-snapshot-ids #{}}
+      (let [roots (into (p/gc-roots this) retain-ids)
+            targets (t/gc-targets retain-ids roots opts)]
+        ;; Parent and payload CIDs in the adapter's DAG-JSON commits are
+        ;; strings. A recursive IPFS pin alone does not walk those strings.
+        (when (seq roots)
+          (let [pinned (set (str/split-lines (:out (ipfs "pin" "ls" "--type=recursive" "--quiet"))))]
+            (loop [pending (seq roots) seen #{}]
+              (when-let [cid (first pending)]
+                (if (contains? seen cid)
+                  (recur (next pending) seen)
+                  (let [{:keys [parents root]} (read-commit cid)]
+                    (t/check-native-gc-roots! (cond-> [cid] (seq root) (conj root)) pinned)
+                    (recur (concat parents (next pending)) (conj seen cid))))))))
+        ;; Pins belong to the repository and may have other owners.
+        (let [removed (into #{} (keep #(second (re-matches #"removed (.+)" %)))
+                            (str/split-lines (:out (ipfs "repo" "gc"))))]
+          {:deleted-snapshot-ids (set (filter removed targets))}))))
 
   p/Watchable
   (watch! [this callback] (p/watch! this callback nil))

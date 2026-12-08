@@ -226,12 +226,12 @@
       (let [c2 (p/delete-branch! c :feature)]
         (is (= #{:main} (p/branches c2)))))))
 
-(deftest test-gc-roots-union
+(deftest test-gc-roots
   (let [a (make-mock "sys-a" "snap-a0")
         b (make-mock "sys-b" "snap-b0")
         c (composite/pullback [a b])]
-    (testing "gc-roots is union of sub-system roots"
-      (is (= #{"snap-a0" "snap-b0"} (p/gc-roots c))))))
+    (testing "gc-roots names the current composite snapshot"
+      (is (= #{(p/snapshot-id c)} (p/gc-roots c))))))
 
 (deftest test-as-of-with-known-snapshot
   (let [a (make-mock "sys-a" "snap-a0")

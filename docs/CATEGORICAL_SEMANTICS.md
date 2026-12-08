@@ -298,10 +298,14 @@ Each protocol on the composite is derived from the sub-systems via a specific **
 | **branch!** | Branch ALL sub-systems | Functorial lift of branch morphism |
 | **commit!** | Commit each sub-system in order | Product of morphisms |
 | **history** | Walk composite parent chain | Morphism chain in composite category |
-| **gc-roots** | Union of sub-system roots | Coproduct of root sets |
+| **gc-roots** | Current composite snapshot ID | A root in the product's snapshot space |
 | **conflicts** | Union of sub-system conflicts | Coproduct of conflict sets |
 | **diff** | Per-system diffs `{sys-id → diff}` | Component-wise in product category |
 | **capabilities** | Intersection (logical AND) | Meet in capability lattice |
+
+During a sweep, the composite projects each retained ID into its children's
+snapshot spaces. Children sharing the composite store contribute to one combined
+mark. See [composite retention](STORAGE_GC.md#what-stays-live).
 
 ### Monoidal Property
 

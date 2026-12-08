@@ -18,7 +18,6 @@
   (:refer-clojure :exclude [await ancestors])
   (:require [clojure.set :as set]
             [clojure.string :as str]
-            [datahike.api :as d]
             [geschichte.async :as execution]
             [geschichte.bytes :as gbytes]
             [geschichte.diff :as gdiff]
@@ -26,11 +25,14 @@
             [geschichte.query :as query]
             [geschichte.repo :as repo]
             [geschichte.workspace :as workspace]
-            [is.simm.partial-cps.async :refer [await]]
+            #?(:clj [is.simm.partial-cps.async :refer [async await]]
+               :cljs [is.simm.partial-cps.async :refer [await]])
             [yggdrasil.protocols :as p]
+            [yggdrasil.adapters.datahike :as datahike]
             [yggdrasil.adapters.datahike-cleanup :as cleanup]
             [yggdrasil.types :as t])
-  #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]))
+  #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]
+                            [is.simm.partial-cps.async :refer [async]]))
   #?(:clj (:require [geschichte.macros :refer [platform-async]])))
 
 (defn- branch-ref [name]
@@ -583,33 +585,11 @@
     (->> (repo/refs conn)
          vals
          (remove nil?)
-         (keep (fn [cid] (:geschichte.commit/snapshot (repo/commit-by-id conn cid))))
          (map str)
          set))
 
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
-  (gc-sweep! [_ _snapshot-ids opts]
-    ;; Reclaim orphaned Datahike index blobs. Datahike computes its own
-    ;; reachability, so the coordinator's snapshot-ids are ignored — same
-    ;; contract as the datahike adapter.
-    ;;
-    ;; A NON-EPOCH `:remove-before` IS REFUSED, and that is the whole point of
-    ;; this method existing rather than letting the generic adapter run.
-    ;; `:geschichte.commit/snapshot` resolves through `d/commit-as-db`, so a
-    ;; Datahike commit record IS a Git tree — and Datahike follows ancestry only
-    ;; while a record is newer than the cutoff, because its own liveness rule is
-    ;; reachability AND recency. Geschichte's refs are ordinary datoms, invisible
-    ;; to that rule, so every commit looks like unreferenced old history.
-    ;;
-    ;; Measured: three commits plus a non-epoch cutoff reclaimed 75 keys, after
-    ;; which `repo/tree`, `repo/status` and `repo/tree-at` all throw "Geschichte
-    ;; commit names a missing Datahike checkpoint" while `repo/read` still works
-    ;; — a silently half-destroyed repository. Refusing is strictly better than
-    ;; reclaiming and bricking.
-    ;;
-    ;; Epoch (the default) is safe and reclaims writes published to Konserve
-    ;; that no transaction ever made reachable: interrupted pack imports, killed
-    ;; agents, aborted large writes.
+  (gc-sweep! [_ retain-ids opts]
     (let [opts (t/async-gc-opts "geschichte/gc-sweep!" opts)
           rb   (:remove-before opts)
           epoch (#?(:clj java.util.Date. :cljs js/Date.) 0)]
@@ -621,13 +601,18 @@
                         {:type :geschichte/unsafe-gc-cutoff
                          :remove-before rb
                          :system system-name})))
-      (platform-async
+      (async
        (if (:dry-run? opts)
          {:system-id system-name :dry-run? true}
-         (let [removed (await (execution/io-result (d/gc-storage conn epoch)
-                                                   execution/default-opts))]
+         (let [checkpoints (mapv (fn [id]
+                                   (or (:geschichte.commit/snapshot (resolve-commit conn id))
+                                       (throw (ex-info "Unknown Geschichte snapshot" {:snapshot-id id}))))
+                                 retain-ids)
+               removed (await (datahike/sweep-with-pins! conn checkpoints epoch opts))]
            {:system-id system-name
-            :reclaimed (if (counted? removed) (count removed) 0)})))))
+            :reclaimed (cond (number? removed) removed
+                             (counted? removed) (count removed)
+                             :else 0)})))))
 
   p/CheckpointOriginValidator
   (-validate-checkpoint-origin [this descriptor opts]

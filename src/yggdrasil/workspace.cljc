@@ -20,6 +20,7 @@
   (:require [yggdrasil.protocols :as p]
             [yggdrasil.types :as t]
             [yggdrasil.registry :as reg]
+            #?(:clj [yggdrasil.gc :as gc])
             [yggdrasil.hooks :as hooks]))
 
 ;; ============================================================
@@ -250,39 +251,31 @@
    ref-key: string like 'git:repo1/:feature'
    system: the system value (already checked out to the branch)"
   [workspace ref-key system]
-  (swap! (:refs workspace) assoc ref-key system)
-  ;; Cache the connection for reuse
-  (let [sid (p/system-id system)
-        branch (if (satisfies? p/Branchable system)
-                 (name (p/current-branch system))
-                 "main")]
-    (swap! (:conn-cache workspace) assoc [sid branch] system)
-    ;; Register in the registry
-    (when (satisfies? p/Snapshotable system)
-      (when-let [snap-id (p/snapshot-id system)]
-        (reg/register! (:registry workspace)
-                       (t/->RegistryEntry
-                        (str snap-id)
-                        sid
-                        branch
-                        @(:hlc-atom workspace)
-                        nil
-                        (p/parent-ids system)
-                        {:held true :ref-key ref-key}))
-        (reg/flush! (:registry workspace)))))
+  (locking (:refs workspace)
+    (let [registry (:registry workspace)
+          sid (p/system-id system)
+          branch (if (satisfies? p/Branchable system) (name (p/current-branch system)) "main")
+          snap-id (when (satisfies? p/Snapshotable system) (p/snapshot-id system))]
+      (if snap-id
+        (reg/pin! registry ref-key
+                  (t/->RegistryEntry (str snap-id) sid branch @(:hlc-atom workspace) nil
+                                     (p/parent-ids system) {:held true :ref-key ref-key}))
+        (reg/unpin! registry ref-key))
+      (swap! (:refs workspace) assoc ref-key system)
+      (swap! (:conn-cache workspace) assoc [sid branch] system)))
   workspace)
 
 (defn release-ref!
   "Release a held reference. The branch's snapshots become
    eligible for GC after the grace period."
   [workspace ref-key]
-  (when-let [system (get @(:refs workspace) ref-key)]
-    (let [sid (p/system-id system)
-          branch (if (satisfies? p/Branchable system)
-                   (name (p/current-branch system))
-                   "main")]
-      (swap! (:conn-cache workspace) dissoc [sid branch])))
-  (swap! (:refs workspace) dissoc ref-key)
+  (locking (:refs workspace)
+    (when-let [system (get @(:refs workspace) ref-key)]
+      (let [sid (p/system-id system)
+            branch (if (satisfies? p/Branchable system) (name (p/current-branch system)) "main")]
+        (swap! (:conn-cache workspace) dissoc [sid branch])))
+    (swap! (:refs workspace) dissoc ref-key)
+    (reg/unpin! (:registry workspace) ref-key))
   workspace)
 
 (defn held-refs
@@ -486,11 +479,10 @@
    ;; coordinated GC spans native adapters (git/btrfs/zfs/…) → JVM-only. On cljs
    ;; fail legibly instead of calling `nil` (a silent NPE); durable-CRDT GC is
    ;; available cross-platform via yggdrasil.convergent.durable/gc!.
-   (let [gc-sweep! #?(:clj (requiring-resolve 'yggdrasil.gc/gc-sweep!)
-                      :cljs (fn [& _] (throw (ex-info "coordinated workspace gc! is JVM-only; use durable-CRDT gc! on cljs" {:platform :cljs}))))]
-     (gc-sweep! (:registry workspace)
-                (vals @(:systems workspace))
-                (t/async-gc-opts "workspace/gc!" opts)))))
+   #?(:clj (gc/gc-sweep! (:registry workspace)
+                         (vals @(:systems workspace))
+                         (t/async-gc-opts "workspace/gc!" opts))
+      :cljs (throw (ex-info "Coordinated workspace GC is JVM-only" {:platform :cljs})))))
 
 ;; ============================================================
 ;; Lifecycle
