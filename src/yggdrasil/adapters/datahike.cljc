@@ -772,6 +772,56 @@
                      (conj result (str (commit-id-of raw-db)))))
             (recur (vec rest) (conj visited current) result)))))))
 
+(defn- lowest-common-ancestor
+  "The merge base of refs `a` and `b` (branch keywords or commit UUIDs): a
+   common ancestor that is no ancestor of another common ancestor, as a
+   commit-id string, or nil when they share none.
+
+   The first common ancestor a walk meets is not enough. Once a branch forked
+   EARLIER has merged, its fork point is a parent of that merge commit, so a
+   walk from the merged-into head can meet it before the later fork point it
+   descends from: two siblings forked one after the other, merged in order,
+   and the second merge took the older base. Its 3-way merge then saw every
+   datom between the two fork points as the second branch's own work and
+   replayed what that branch had merely inherited over the parent's newer
+   edits (a cardinality-one value reverted, without a conflict).
+
+   So the walk from `b` stops at each common ancestor it meets (whatever lies
+   behind one is common too, and its ancestor), and of the ones it collected
+   those that are an ancestor of another are dropped. Of several that remain
+   (a criss-cross history), the walk's first."
+  [store a b]
+  (let [load-stored (fn [r]
+                      (try (let [ref (cond (keyword? r) r
+                                           (uuid? r) r
+                                           :else (some->> r str parse-uuid))]
+                             (when ref (k/get store ref nil {:sync? true})))
+                           (catch #?(:clj Exception :cljs :default) _ nil)))
+        ancestors-a (set (walk-history store [a] {:limit nil}))
+        ;; [cid parents] of each common ancestor the walk from b meets first
+        candidates (loop [queue [b] visited #{} found []]
+                     (if-let [[current & rest] (seq queue)]
+                       (if (visited current)
+                         (recur (vec rest) visited found)
+                         (if-let [raw-db (load-stored current)]
+                           ;; test the COMMIT of the loaded ref itself (a branch
+                           ;; head or parent commit), so a fast-forward base (b's
+                           ;; own head) is found
+                           (let [cid (str (commit-id-of raw-db))]
+                             (if (ancestors-a cid)
+                               (recur (vec rest) (conj visited current)
+                                      (if (some #(= cid (first %)) found)
+                                        found
+                                        (conj found [cid (parent-ids-of raw-db)])))
+                               (recur (into (vec rest) (parent-ids-of raw-db))
+                                      (conj visited current) found)))
+                           (recur (vec rest) (conj visited current) found)))
+                       found))]
+    (if (next candidates)
+      (let [behind (set (walk-history store (vec (mapcat second candidates)) {:limit nil}))]
+        (some (fn [[cid]] (when-not (behind cid) cid)) candidates))
+      (ffirst candidates))))
+
 ;; ============================================================
 ;; DatahikeSystem record
 ;; ============================================================
@@ -924,30 +974,8 @@
   (common-ancestor [_ a b _opts]
     (let [store (store-of conn)
           norm (fn [x] (cond (keyword? x) x (uuid? x) x
-                             :else (or (parse-uuid (str x)) x)))
-          load-stored (fn [r]
-                        (try (let [ref (cond (keyword? r) r
-                                             (uuid? r) r
-                                             :else (some->> r str parse-uuid))]
-                               (when ref (k/get store ref nil {:sync? true})))
-                             (catch #?(:clj Exception :cljs :default) _ nil)))
-          ancestors-a (set (walk-history store [(norm a)] {:limit nil}))]
-      (loop [queue [(norm b)]
-             visited #{}]
-        (when (seq queue)
-          (let [[current & rest] queue]
-            (if (visited current)
-              (recur (vec rest) visited)
-              (if-let [raw-db (load-stored current)]
-                ;; test the COMMIT of the loaded ref itself (a branch head or
-                ;; parent commit) — the old loop only tested raw queue entries,
-                ;; so a fast-forward base (b's own head) was never found.
-                (let [cid (str (commit-id-of raw-db))]
-                  (if (ancestors-a cid)
-                    cid
-                    (recur (into (vec rest) (parent-ids-of raw-db))
-                           (conj visited current))))
-                (recur (vec rest) (conj visited current)))))))))
+                             :else (or (parse-uuid (str x)) x)))]
+      (lowest-common-ancestor store (norm a) (norm b))))
 
   (commit-graph [this] (p/commit-graph this nil))
   (commit-graph [this _opts]
