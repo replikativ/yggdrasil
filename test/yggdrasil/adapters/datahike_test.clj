@@ -1336,3 +1336,47 @@
             (is (some? (p/snapshot-meta sys held)))
             (is (some? (p/snapshot-meta sys head)))))
         (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest merge-base-is-the-lowest-common-ancestor-after-a-sibling-merge
+  (testing "a sibling forked EARLIER and merged first puts its older fork point
+            into the parent's history (as the merge commit's other parent). The
+            merge base of a sibling forked LATER is still its own fork point, not
+            that older commit: an older base makes the later sibling's merge
+            replay rows it merely inherited over the parent's newer edits"
+    (let [sys (dha/create *conn* {:system-name "t"})]
+      (d/transact *conn* [{:db/ident :job/id :db/valueType :db.type/string
+                           :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                          {:db/ident :job/status :db/valueType :db.type/keyword
+                           :db/cardinality :db.cardinality/one}])
+      ;; sibling A forks before the job exists and changes nothing
+      (p/branch! sys :sib-a)
+      (d/transact *conn* [{:job/id "a" :job/status :running}])
+      ;; sibling B forks after: it inherits the job as :running
+      (let [b-fork-point (p/snapshot-id sys)]
+        (p/branch! sys :sib-b)
+        (d/transact *conn* [{:job/id "b" :job/status :running}])
+        (p/merge! sys :sib-a)
+        (d/transact *conn* [{:job/id "a" :job/status :completed}])
+        (is (= b-fork-point (p/common-ancestor sys :sib-b (p/current-branch sys)))
+            "the merge base is B's fork point")
+        (p/merge! sys :sib-b)
+        (is (= :completed (:job/status (d/entity @*conn* [:job/id "a"])))
+            "B's merge does not revert the parent's edit of a row B only inherited")
+        (is (= :running (:job/status (d/entity @*conn* [:job/id "b"]))))))))
+
+(deftest merge-base-prefers-the-lowest-of-several-common-ancestors
+  (testing "with several common ancestors on different paths, the one that is no
+            ancestor of another is the merge base, whatever the walk meets first"
+    (let [sys (dha/create *conn* {:system-name "t"})]
+      (d/transact *conn* [{:note/text "0"}])
+      (p/branch! sys :old)
+      (dotimes [i 3] (d/transact *conn* [{:note/text (str "main-" i)}]))
+      (let [fork-point (p/snapshot-id sys)]
+        (p/branch! sys :young)
+        (let [ysys (p/checkout sys :young)]
+          (d/transact (:conn ysys) [{:note/text "young"}])
+          (dotimes [i 4] (d/transact *conn* [{:note/text (str "later-" i)}]))
+          (p/merge! sys :old)
+          (is (= fork-point (p/common-ancestor sys :young (p/current-branch sys))))
+          (is (= fork-point (p/common-ancestor sys (p/current-branch sys) :young))
+              "the merge base does not depend on the argument order"))))))

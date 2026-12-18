@@ -21,6 +21,12 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Fixed
 
+- Datahike `common-ancestor` returns the lowest common ancestor. After a branch
+  forked earlier had merged, the walk could meet that branch's older fork point
+  (a parent of its merge commit) first and return it as the merge base of a
+  sibling forked later. That sibling's 3-way merge then replayed what it had
+  only inherited over the target's newer edits, reverting cardinality-one
+  values (and re-asserting retracted datoms) without a conflict.
 - Composite GC protects holds and live registry observations under child system
   IDs and can mark a current tuple produced by checkout before it is indexed.
 - Coordinated GC rejects independent sweeps over separately opened handles to
