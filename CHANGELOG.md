@@ -21,6 +21,12 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Fixed
 
+- Geschichte `merge-down!` refuses an overlay with uncommitted changes with
+  `:type :geschichte/uncommitted-changes` and their `:paths`, also with `:force?`
+  or `:commit`, and before it writes to the parent. A merge takes commits only:
+  such files were left out silently and lost when the overlay was discarded.
+  Commit or undo them and merge again. Files the overlay inherited uncommitted
+  and has not touched, and ignored untracked files, do not refuse it.
 - `merge-down!` of a durable CRDT's overlay no longer drops what the parent wrote
   after the overlay was taken. It joined into the parent value forked from and
   overwrote the branch head with that, elements, removals and commits alike. It

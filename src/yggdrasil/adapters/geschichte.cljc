@@ -22,6 +22,7 @@
             [geschichte.async :as execution]
             [geschichte.bytes :as gbytes]
             [geschichte.diff :as gdiff]
+            [geschichte.ignore :as ignore]
             [geschichte.merge.core :as graph]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
@@ -332,8 +333,35 @@
      (when-let [error (or failure cleanup-failure)]
        (throw error)))))
 
+(defn- uncommitted-paths
+  "Sorted paths with changes made in the overlay workspace `conn` that no commit has.
+  `start` is its database value when the overlay was created: a file that was
+  uncommitted then and has not been touched since is not among them. Neither is an
+  ignored untracked file."
+  [conn start]
+  (platform-async
+   (let [{:keys [staged unstaged untracked]} (await (repo/status conn))
+         tracked (into (sorted-set) (concat staged unstaged))]
+     (when (or (seq tracked) (seq untracked))
+       (let [head (await (repo/tree conn :head))
+             index (repo/index-tree conn)
+             work (query/worktree @conn)
+             start-head (await (repo/tree conn (or (get (query/refs start) (query/current-ref start))
+                                                   :empty)))
+             start-index (repo/index-tree (atom start))
+             start-work (query/worktree start)
+             untouched? (fn [path]
+                          (and (= (get work path) (get start-work path))
+                               (= (get index path) (get start-index path))
+                               ;; A commit of other files takes what was staged with it.
+                               (some #(= (get head path) (get % path)) [start-head start-index])))
+             untracked (remove #(or (tracked %) (untouched? %)) untracked)
+             untracked (when (seq untracked)
+                         (ignore/filter-visible (await (ignore/rules conn)) untracked))]
+         (into (sorted-set) (concat (remove untouched? tracked) untracked)))))))
+
 (defrecord GeschichteOverlay
-           [parent local-writes workspace-branch base-snapshot mode owned-conn cleanup-owner]
+           [parent local-writes workspace-branch base-snapshot mode owned-conn cleanup-owner start]
   p/Overlayable
   (base-ref [_] base-snapshot)
   (peek-parent [_] parent)
@@ -354,6 +382,12 @@
        (when-not (:clean? parent-status)
          (throw (ex-info "Cannot merge a Geschichte workspace into a dirty parent"
                          {:status parent-status})))
+       ;; A merge takes commits. `:force?` is about conflicts and `:commit` about
+       ;; history: neither says that the files may be dropped.
+       (when-let [paths (seq (await (uncommitted-paths (:conn @local-writes) start)))]
+         (throw (ex-info "Cannot merge a Geschichte overlay with uncommitted changes; commit or undo them first"
+                         {:type :geschichte/uncommitted-changes
+                          :paths (vec paths)})))
        (let [pconn (:conn parent)
              wconn (:conn @local-writes)
              ref (if (:ref opts) (branch-ref (:ref opts)) (repo/current-ref wconn))
@@ -436,7 +470,7 @@
             (await (repo/materialize-bytes! child-conn [] {:force? true}))
             (await (repo/reset! child-conn historical-commit {:mode :hard})))
           (->GeschichteOverlay parent (atom (->GeschichteSystem child-conn system-name))
-                               branch base :frozen child-conn owner))
+                               branch base :frozen child-conn owner @child-conn))
         (catch #?(:clj Throwable :cljs :default) error
           (if @child
             (let [cleanup-error (try (await (cleanup/discard! owner execution/default-opts)) nil

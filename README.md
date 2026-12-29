@@ -596,8 +596,18 @@ Attached/global code roots, network access and remote workers need their own
 declared policies. The child remains writable. Merge still uses the checkpoint's
 logical Git HEAD as its base, not its Datahike commit ID; inherited dirty changes
 can enter a later child commit. Existing conflict handling and dirty-parent
-refusal remain in force. A checkpoint is not a claim that only post-checkpoint
-edits will be published, nor proof of which files an agent actually read.
+refusal remain in force, and dirty changes made in the child refuse the merge.
+A checkpoint is not a claim that only post-checkpoint edits will be published,
+nor proof of which files an agent actually read.
+
+`merge-down!` takes the overlay's commits. Changes made in the overlay and not
+committed, staged or not, new untracked files included, refuse it with
+`:type :geschichte/uncommitted-changes` and their `:paths`, also under `:force?`
+and `:commit`; the parent is unchanged, and the overlay merges once they are
+committed or undone. Two kinds of files do not refuse it and are not merged:
+ignored untracked files, and files that were already uncommitted when the overlay
+was created and have not been touched in it. The latter are the parent's, or those
+of the checkpoint the overlay was created from. `discard!` drops uncommitted files.
 
 Geschichte storage GC preserves logical history and accepts only the epoch as
 `:remove-before`. It pins checkpoints for retained logical commits and reports

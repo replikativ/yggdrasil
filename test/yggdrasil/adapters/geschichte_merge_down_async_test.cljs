@@ -90,3 +90,52 @@
     (testing "only feature moved"
       (is (= (assoc-in before [:refs "refs/heads/feature"] tip) (logical-view conn))))
     (<? (p/discard! child))))
+
+(defn- refusal-of [child opts]
+  (async (try (<? (p/merge-down! child opts)) nil
+              (catch :default e (select-keys (ex-data e) [:type :paths])))))
+
+(defn- refused [& paths]
+  {:type :geschichte/uncommitted-changes :paths (vec paths)})
+
+(deftest-async an-overlay-with-uncommitted-files-is-not-merged-down-on-node
+  (let [conn   (<? (new-repo))
+        child  (<? (p/overlay (gy/create conn) {}))
+        fork   (gy/connection child)
+        before (logical-view conn)]
+    (<? (repo/write! fork "new.txt" (bytes/utf8 "new")))
+    (testing "an overlay without commits"
+      (is (= (refused "new.txt") (<? (refusal-of child {})))))
+    (<? (commit-file! fork "new.txt" "new"))
+    (<? (repo/remove! fork "base.txt"))
+    (testing "a deletion after a commit that would fast-forward, forced or not"
+      (is (= (refused "base.txt") (<? (refusal-of child {}))))
+      (is (= (refused "base.txt") (<? (refusal-of child {:force? true})))))
+    (is (= before (logical-view conn)))
+    (<? (commit-file! conn "parent.txt" "parent"))
+    (let [diverged (logical-view conn)]
+      (is (= (refused "base.txt") (<? (refusal-of child {}))) "diverged")
+      (is (= diverged (logical-view conn))))
+    (<? (repo/stage-all! fork))
+    (<? (repo/commit! fork {:message "delete base.txt"}))
+    (<? (p/merge-down! child {}))
+    (is (= ["new.txt" "parent.txt"] (repo/files conn)) "committed, it merges")
+    (<? (p/discard! child))))
+
+(deftest-async inherited-uncommitted-files-refuse-a-merge-once-changed-on-node
+  (let [conn (<? (new-repo))
+        _    (<? (repo/write! conn "inherited.txt" (bytes/utf8 "parent")))
+        _    (<? (repo/write! conn "base.txt" (bytes/utf8 "parent")))
+        child (<? (p/overlay (gy/create conn) {}))
+        fork (gy/connection child)]
+    (is (str/includes? (str (ex-message (try (<? (p/merge-down! child {})) nil (catch :default e e))))
+                       "dirty parent"))
+    (<? (repo/stage-all! conn))
+    (<? (repo/commit! conn {:message "the parent's files"}))
+    (let [before (logical-view conn)]
+      (<? (p/merge-down! child {}))
+      (is (= before (logical-view conn)) "untouched, they are the parent's")
+      (<? (repo/write! fork "inherited.txt" (bytes/utf8 "overlay")))
+      (is (= (refused "inherited.txt") (<? (refusal-of child {}))))
+      (is (= before (logical-view conn))))
+    (<? (p/discard! child))))
