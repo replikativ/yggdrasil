@@ -1,7 +1,8 @@
 (ns yggdrasil.adapters.geschichte-merge-down-async-test
   "`merge-down!` of Geschichte overlays through real Node channel/CPS IO. The JVM
    suite (geschichte_test.clj) covers the cases; this covers the asynchronous path."
-  (:require [cljs.test :refer-macros [is]]
+  (:require [cljs.test :refer-macros [is testing]]
+            [clojure.string :as str]
             [datahike.api :as d]
             [geschichte.bytes :as bytes]
             [geschichte.query :as query]
@@ -57,4 +58,35 @@
            (log-messages conn)))
     (let [base (<? (text-at conn "base.txt")) parent (<? (text-at conn "parent.txt"))]
       (is (= ["fork" "parent"] [base parent])))
+    (<? (p/discard! child))))
+
+(deftest-async a-merge-down-that-fails-leaves-nothing-behind-on-node
+  (let [conn   (<? (new-repo))
+        child  (<? (p/overlay (gy/create conn) {}))
+        fork   (gy/connection child)
+        _      (<? (commit-file! conn "parent.txt" "parent"))
+        _      (<? (commit-file! fork "fork.txt" "fork"))
+        before (logical-view conn)
+        ;; the merge is prepared in the parent; then its commit is refused
+        error  (try (<? (p/merge-down! child {:message ""})) nil (catch :default e e))]
+    (is (str/includes? (str (ex-message error)) "must not be blank"))
+    (is (= before (logical-view conn)))
+    (<? (p/merge-down! child))
+    (is (= #{"base.txt base" "parent.txt parent" "fork.txt fork" "Merge workspace :main"}
+           (log-messages conn)))
+    (is (= #{"refs/heads/main"} (set (keys (repo/refs conn)))))
+    (<? (p/discard! child))))
+
+(deftest-async merging-down-another-ref-leaves-the-current-one-alone-on-node
+  (let [conn (<? (new-repo))
+        _    (<? (repo/create-ref! conn "refs/heads/feature" (repo/head-commit conn)))
+        child (<? (p/overlay (gy/create conn) {}))
+        fork (gy/connection child)
+        _    (<? (repo/checkout! fork "feature"))
+        _    (<? (commit-file! conn "main.txt" "main"))
+        tip  (<? (commit-file! fork "feature.txt" "feature"))
+        before (logical-view conn)]
+    (<? (p/merge-down! child))
+    (testing "only feature moved"
+      (is (= (assoc-in before [:refs "refs/heads/feature"] tip) (logical-view conn))))
     (<? (p/discard! child))))

@@ -21,6 +21,13 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Fixed
 
+- Geschichte `merge-down!` of an overlay on another logical ref than the parent
+  has checked out no longer resets the parent's current ref to it. A
+  fast-forward moves only that ref; one that diverged is refused with
+  `:type :geschichte/diverged-ref` until the parent checks it out.
+- A Geschichte `merge!` or `merge-down!` that fails half way takes back the merge
+  it prepared, which had blocked later ones as a dirty worktree, and removes its
+  temporary ref.
 - Geschichte `merge-down!` with `:force?` no longer drops commits the parent made
   after the overlay forked, nor moves its branch back when the overlay has no
   commits. It merges three-way like an unforced one and resolves conflicting

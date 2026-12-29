@@ -18,6 +18,7 @@
   (:refer-clojure :exclude [await ancestors])
   (:require [clojure.set :as set]
             [clojure.string :as str]
+            [datahike.api :as d]
             [geschichte.async :as execution]
             [geschichte.bytes :as gbytes]
             [geschichte.diff :as gdiff]
@@ -231,8 +232,43 @@
                  plan conflicts)
       (assoc :conflicts {} :clean? true)))
 
+(defn- transact! [conn tx-data]
+  (execution/io-result #?(:clj (d/transact conn tx-data)
+                          :cljs (d/transact! conn tx-data))
+                       execution/default-opts))
+
+(defn- settle!
+  "Return once every write already handed to `conn` has landed. A call that failed
+  waiting for its write (an interrupt, say) may still have it queued."
+  [conn]
+  (transact! conn []))
+
+(defn- pending-merge
+  "Id of the commit a prepared merge names as its second parent, or nil."
+  [conn]
+  (d/q '[:find ?id .
+         :where
+         [_ :geschichte.repo/merge-parent ?commit]
+         [?commit :geschichte.commit/id ?id]]
+       @conn))
+
+(defn- undo-prepared-merge!
+  "Take back the merge `plan` prepared in `conn`, unless it was committed or never
+  prepared. Preparing required a clean worktree, so HEAD's tree is what was there."
+  [conn {:keys [ours theirs]}]
+  (platform-async
+   (await (settle! conn))
+   (when (and (= theirs (pending-merge conn))
+              (= ours (:geschichte.commit/id (head conn))))
+     (await (repo/checkout! conn (repo/current-ref conn) {:force? true}))
+     (await (transact! conn [[:db/retract
+                              (:db/id (query/repository @conn))
+                              :geschichte.repo/merge-parent
+                              [:geschichte.commit/id theirs]]])))))
+
 (defn- commit-plan!
-  "Commit a merge plan on `conn`'s current ref."
+  "Commit a merge plan on `conn`'s current ref, or throw leaving `conn` as it was.
+  Geschichte prepares a merge and commits it in two writes."
   [conn {:keys [ours theirs clean? conflicts baseless?] :as plan} opts]
   (platform-async
    (when baseless?
@@ -242,10 +278,20 @@
      (throw (ex-info "Geschichte merge has unresolved conflicts"
                      {:type :geschichte/merge-conflict
                       :conflicts conflicts})))
-   (await (repo/prepare-merge! conn plan))
-   (await (repo/commit! conn {:message (:message opts)
-                              :author (or (:author opts) "unknown")
-                              :time (:time opts)}))))
+   (let [earlier (pending-merge conn)
+         failure (try
+                   (await (repo/prepare-merge! conn plan))
+                   (await (repo/commit! conn {:message (:message opts)
+                                              :author (or (:author opts) "unknown")
+                                              :time (:time opts)}))
+                   nil
+                   (catch #?(:clj Throwable :cljs :default) error error))]
+     (when failure
+       (when-not earlier                ; one prepared by someone else is theirs
+         (try (await (undo-prepared-merge! conn plan))
+              (catch #?(:clj Throwable :cljs :default) error
+                #?(:clj (.addSuppressed ^Throwable failure error) :cljs error))))
+       (throw failure)))))
 
 (defn- reachable?
   "Whether `target` is `from` or one of its ancestors in `commits`."
@@ -278,6 +324,7 @@
                    nil
                    (catch #?(:clj Throwable :cljs :default) error error))
          cleanup-failure (try
+                           (when failure (await (settle! pconn)))
                            (when (contains? (repo/refs pconn) tmp)
                              (await (repo/delete-branch! pconn tmp {:force? true})))
                            nil
@@ -310,6 +357,7 @@
        (let [pconn (:conn parent)
              wconn (:conn @local-writes)
              ref (if (:ref opts) (branch-ref (:ref opts)) (repo/current-ref wconn))
+             parent-ref (repo/current-ref pconn)
              wrefs (repo/refs wconn)
              prefs (repo/refs pconn)
              canonical (ref-target prefs ref)
@@ -333,11 +381,20 @@
            (do
              (await (workspace/publish! pconn wconn {:ref ref :commit tip}))
              ;; Publication intentionally transfers only immutable history + the
-             ;; canonical ref. A live parent workspace also needs its index/worktree
-             ;; advanced so virtual filesystem readers observe the merge immediately.
-             (await (repo/reset! pconn tip {:mode :hard})))
+             ;; canonical ref. A parent that has this ref checked out also needs
+             ;; its index/worktree advanced so virtual filesystem readers observe
+             ;; the merge immediately. This moves no ref.
+             (when (= ref parent-ref)
+               (await (repo/checkout! pconn ref {:force? true}))))
 
-           ;; The parent advanced since the overlay forked: a three-way merge.
+           ;; The parent advanced since the overlay forked: a three-way merge,
+           ;; which happens in the worktree of the ref it merges into.
+           (not= ref parent-ref)
+           (throw (ex-info "Cannot merge into a diverged ref the parent has not checked out"
+                           {:type :geschichte/diverged-ref
+                            :ref ref :parent-ref parent-ref
+                            :ours canonical :theirs tip}))
+
            :else
            (await (merge-diverged! pconn wconn tip
                                    (update opts :message
