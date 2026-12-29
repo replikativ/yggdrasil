@@ -113,7 +113,7 @@
   (merge! [this source opts]
     (async+sync (:sync? opts)
                 (async
-                 (let [h         (await (d/load-head kv-store source config opts))
+                 (let [h         (await (d/load-source-head this source opts))
                        src       (d/restore-fused comparator (:root h) storage opts)
                        u         (await (d/set-union root src comparator opts))
                        ;; author a MERGE commit: parents = {this tip, source tip} (datahike merge!)
@@ -177,11 +177,14 @@
                    ;; nodes) — enumerate the registry, collect each head's roots, and spare
                    ;; the registry + head cells. `snapshot-ids` are held-snapshot roots
                    ;; (stringified UUIDs → parse for the reachability walk).
-                   (let [held (await (d/retained-crdt-mark kv-store snapshot-ids false gc-opts))
+                   (let [overlays (await (d/overlay-snapshots
+                                          storage #(d/materialize-root! (:root %) (:storage %) gc-opts) gc-opts))
+                         held (await (d/retained-crdt-mark kv-store (into overlays snapshot-ids) false gc-opts))
+                         {:keys [roots tips]} (d/overlay-heads storage)
                          branches (await (d/load-branches kv-store config gc-opts))
                          ;; ONE pass: the reachable seed (live head roots) + each branch's TIP.
                          {:keys [roots tips handles]}
-                         (loop [bs (seq branches) roots [] tips [] handles #{}]
+                         (loop [bs (seq branches) roots roots tips tips handles #{}]
                            (if-let [branch (first bs)]
                              (let [h (await (d/load-head kv-store branch config gc-opts))
                                    addr (await (d/head-address (:root h) storage comparator gc-opts))]
@@ -293,14 +296,7 @@
    Returns a NEW g with `dirty?` cleared (callers must ADOPT it). (async+sync)"
   ([g] (flush! g c/default-opts))
   ([g opts]
-   (async+sync (:sync? opts)
-               (async
-                (if (:dirty? g)
-                  (let [{:keys [root-node]} (await (d/flush-set-fused! (:root g) (:storage g) opts))]
-                    (await (d/save-head! (:kv-store g) (:branch g)
-                                         {:root root-node :commit (:commit g)} (:config g) opts))
-                    (assoc g :dirty? false))
-                  g)))))
+   (d/single-root-flush! g opts)))
 
 ;; ============================================================
 ;; Cross-store sync + GC — cross-platform

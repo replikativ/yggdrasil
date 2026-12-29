@@ -28,6 +28,7 @@
   (:require [yggdrasil.kbridge :as kb]
             [konserve.utils :as ku]
             [yggdrasil.storage :as store]
+            [yggdrasil.convergent :as c]
             [yggdrasil.convergent.dag :as dag]
             [yggdrasil.types :as t]
             [konserve.gc :as kgc]
@@ -39,10 +40,11 @@
             [org.replikativ.persistent-sorted-set :as pss]
             [org.replikativ.persistent-sorted-set.fressian :as pss-fress]
             #?(:cljs [is.simm.partial-cps.sequence :as aseq])
-            #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]]))
+            #?(:cljs [org.replikativ.persistent-sorted-set.btset :as btset :refer [BTSet]]))
   #?(:cljs (:require-macros [yggdrasil.macros :refer [async+sync]]
                             [is.simm.partial-cps.async :refer [async]]))
-  #?(:clj (:import [org.replikativ.persistent_sorted_set PersistentSortedSet])))
+  #?(:clj (:import [org.replikativ.persistent_sorted_set PersistentSortedSet]
+                   [java.lang.ref WeakReference])))
 
 (def ^:private roots-key :crdt/roots)
 (def ^:private freed-key :crdt/freed)
@@ -81,6 +83,78 @@
     (if-let [ns (:cell-ns config)]
       (keyword "crdt.head" (str ns "::" b))
       (keyword "crdt.head" b))))
+
+;; ============================================================
+;; Overlay isolation — the mutable cells, copy-on-write
+;; ============================================================
+;; Two systems over ONE store can only interfere through its MUTABLE cells: the branch
+;; registry and the head cells. Everything else is content-addressed and write-once. So an
+;; overlay's system works on its parent's store with those cells copy-on-write: a cell it
+;; writes lives in memory, in the overlay, and one it did not write reads through. Every
+;; operation keeps its meaning inside the overlay (a flush sets the overlay's own head, which
+;; `checkout`/`merge!`/`merge-base` then read), and none of them moves a head of the parent's
+;; store. The nodes and commits an overlay writes there are referenced by no head until
+;; `merge-down!` joins its elements into the parent.
+;;
+;; The layer rides on the `:kv-store` because that is what every head access takes, it is
+;; re-derived on read (so it never enters the value codec), and nodes keep going to the real
+;; store under it. The `cell-*` functions are the ONLY ones that touch a branch cell.
+
+(defn- cell-get [kv-store k opts]
+  (async+sync (:sync? opts)
+              (async
+               (if-let [{:keys [cells base]} (::overlay kv-store)]
+                 (if (contains? @cells k)
+                   (get @cells k)
+                   (await (cell-get base k opts)))
+                 (await (kb/k-get kv-store k opts))))))
+
+(defn- cell-assoc! [kv-store k v opts]
+  (async+sync (:sync? opts)
+              (async
+               (if-let [{:keys [cells]} (::overlay kv-store)]
+                 (do (swap! cells assoc k v) nil)
+                 (await (kb/k-assoc kv-store k v opts))))))
+
+(defn- cell-update! [kv-store k f opts]
+  (async+sync (:sync? opts)
+              (async
+               (if-let [{:keys [cells]} (::overlay kv-store)]
+                 (let [below (await (cell-get kv-store k opts))]
+                   (swap! cells (fn [m] (assoc m k (f (get m k below)))))
+                   nil)
+                 (await (kb/k-update kv-store k f opts))))))
+
+(defn- cell-dissoc! [kv-store k opts]
+  (async+sync (:sync? opts)
+              (async
+               (if-let [{:keys [cells]} (::overlay kv-store)]
+                 (do (swap! cells assoc k nil) nil)      ; present but nil: hides the parent's
+                 (await (kb/k-dissoc kv-store k opts))))))
+
+(defn isolate
+  "`sys` as an overlay's writable system: the same value over the same nodes, with branch
+   cells of its own (see above). Its current branch starts at `sys`'s value, so an overlay
+   stays on its fork point however the parent's head moves."
+  [{:keys [kv-store branch config] :as sys}]
+  (if-not kv-store
+    sys                                    ; an in-memory system shares nothing
+    (let [head (select-keys sys [:root :adds :removals :commit])]
+      (-> sys
+          (assoc :kv-store (assoc kv-store ::overlay
+                                  {:base kv-store
+                                   :cells (atom {(head-key config (or branch :main)) head})}))
+          ;; a flush scopes the storage's write buffer, so two writers cannot share it
+          (assoc-in [:storage :pending] (atom nil))))))
+
+(defn isolate-like
+  "`sys` as the next system of the overlay that holds `current`: unchanged when it was
+   derived from `current`, isolated when it came from elsewhere (the parent, say)."
+  [sys current]
+  (if (identical? (:cells (::overlay (:kv-store sys)))
+                  (:cells (::overlay (:kv-store current))))
+    sys
+    (isolate sys)))
 
 ;; ============================================================
 ;; Store lifecycle
@@ -156,6 +230,15 @@
               (let [root (pss/store s storage)] (fn [resolve _reject] (resolve root))))
       :cljs (pss/store s storage opts))))
 
+(defn- root-node-of
+  "The root NODE of set `s`, loaded if `s` was restored and not read since: on cljs its
+   `.-root` is nil until then (the JVM's `.root` loads it). (async+sync)"
+  [s opts]
+  (async+sync (:sync? opts)
+              (async
+               #?(:clj  (.root ^PersistentSortedSet s)
+                  :cljs (await (btset/$root s opts))))))
+
 (defn materialize-root!
   "Ensure flushed set `s`'s root is a durable store object at its content-address key,
    and return that address — the stable snapshot / ship handle. Called at every handle-
@@ -171,7 +254,7 @@
                 ;; export path); then FORCE-write the root node, which the fused flush inlines
                 ;; and skips (`pss/store` no-ops once the address is realized). Idempotent.
                 (let [addr      (await (store-set! s storage opts))
-                      root-node #?(:clj (.root ^PersistentSortedSet s) :cljs (.-root s))]
+                      root-node (await (root-node-of s opts))]
                   (await (kb/k-assoc (:kv-store storage) addr root-node kb/immutable-meta opts))
                   addr)))))
 
@@ -191,7 +274,7 @@
                  (let [root-addr (await (store-set! s storage opts))       ; buffers dirty nodes
                        buffered  @pending
                        root-node (or (some (fn [[a n]] (when (= a root-addr) n)) buffered)
-                                     #?(:clj (.root ^PersistentSortedSet s) :cljs (.-root s)))]
+                                     (await (root-node-of s opts)))]
                    ;; drain every buffered node EXCEPT the root → children to konserve.
                    ;; A store that applies batches atomically gets them as ONE ordered
                    ;; multi-assoc (one write, and one write-hook event a sync layer can
@@ -237,6 +320,7 @@
   [comparator root storage opts]
   (cond
     (nil? root)  (empty-set storage comparator)
+    (set? root)  root                      ; an overlay's fork point (see `isolate`)
     (node? root) (restore-set comparator (store/seed-node! storage root) storage opts)
     :else        (restore-set comparator root storage opts)))
 
@@ -366,7 +450,7 @@
   ([kv-store] (load-branches kv-store {} {:sync? true}))
   ([kv-store config opts]
    (async+sync (:sync? opts)
-               (async (or (await (kb/k-get kv-store (bk config) opts)) #{})))))
+               (async (or (await (cell-get kv-store (bk config) opts)) #{})))))
 
 (defn register-branch!
   "Add `branch` to the registry — an atomic GROW-SET union (konserve `update`, go-locked)
@@ -375,9 +459,9 @@
   ([kv-store branch] (register-branch! kv-store branch {} {:sync? true}))
   ([kv-store branch config opts]
    (async+sync (:sync? opts)
-               (async (await (kb/k-update kv-store (bk config)
-                                          (fn [existing] (conj (or existing #{}) branch))
-                                          opts))))))
+               (async (await (cell-update! kv-store (bk config)
+                                           (fn [existing] (conj (or existing #{}) branch))
+                                           opts))))))
 
 (defn load-head
   "Read a branch's HEAD cell — the whole head value ({:root node …} for a single-root CRDT,
@@ -386,7 +470,15 @@
   ([kv-store branch] (load-head kv-store branch {} {:sync? true}))
   ([kv-store branch config opts]
    (async+sync (:sync? opts)
-               (async (await (kb/k-get kv-store (head-key config branch) opts))))))
+               (async (await (cell-get kv-store (head-key config branch) opts))))))
+
+(defn load-source-head
+  "The head `merge!` takes in from branch `source`. Merging the branch a system is on into
+   itself says nothing, but in an overlay the parent's store has a head under that name too:
+   there it means the parent's current durable state. (async+sync)"
+  [{:keys [kv-store branch config]} source opts]
+  (let [base (when (= source branch) (:base (::overlay kv-store)))]
+    (load-head (or base kv-store) source config opts)))
 
 (defn save-head!
   "Write a branch's HEAD cell (LWW — a head is ONE branch's current working root; unlike the
@@ -395,7 +487,7 @@
   ([kv-store branch head] (save-head! kv-store branch head {} {:sync? true}))
   ([kv-store branch head config opts]
    (async+sync (:sync? opts)
-               (async (await (kb/k-assoc kv-store (head-key config branch) head opts))))))
+               (async (await (cell-assoc! kv-store (head-key config branch) head opts))))))
 
 (defn head-address
   "Public address of a branch's fused, legacy-addressed, or empty root."
@@ -426,9 +518,9 @@
   ([kv-store b config opts]
    (async+sync (:sync? opts)
                (async
-                (await (kb/k-dissoc kv-store (head-key config b) opts))
-                (await (kb/k-update kv-store (bk config)
-                                    (fn [existing] (disj (or existing #{}) b)) opts))))))
+                (await (cell-dissoc! kv-store (head-key config b) opts))
+                (await (cell-update! kv-store (bk config)
+                                     (fn [existing] (disj (or existing #{}) b)) opts))))))
 
 (defn head-cell-keys
   "The pointer cells a branchable CRDT must SPARE from GC: the branches registry + every
@@ -839,7 +931,9 @@
   [src-store dst-store node opts]
   (async+sync (:sync? opts)
               (async
-               (when node
+               ;; an overlay's fork point is a set, not a node: it reads its own nodes, and
+               ;; the union that follows copies its elements
+               (when (and node (not (set? node)))
                  (let [addr (store/node-address node)]
                    (await (kb/k-assoc src-store addr node kb/immutable-meta opts))
                    (await (ship! src-store dst-store addr opts))
@@ -862,6 +956,68 @@
 ;; orphaned nodes. The GC cutoff (`t/gc-cutoff` — `:remove-before`/`:grace-period-ms`)
 ;; below bounds that: a node written after the cutoff is kept, so a deref'd value
 ;; is drainable for ≥ the window (epoch default ⇒ keep everything ⇒ safe).
+
+;; GC marks from the store's heads, and an overlay's are not among them. The storage a system
+;; was opened with (shared by every value derived from it) therefore knows its live overlays,
+;; WEAKLY: one that is dropped without `discard!` costs nothing. A GC run through another
+;; handle or process cannot see them; there the sweep window has to outlast the overlay, or
+;; its snapshot-id has to be passed as retained.
+
+(defn- weak-ref [x] #?(:clj (WeakReference. x) :cljs (js/WeakRef. x)))
+(defn- weak-deref [r] #?(:clj (.get ^WeakReference r) :cljs (.deref r)))
+
+(defn track-overlay!
+  "Let a GC through `parent`'s handle spare what the overlay holding `cell` (an atom of its
+   writable system) refers to, for as long as `cell` is reachable."
+  [parent cell]
+  (when-let [overlays (:overlays (:storage parent))]
+    (alter-meta! cell assoc ::parent parent)
+    (swap! overlays (fn [refs] (conj (filterv weak-deref refs) (weak-ref cell)))))
+  cell)
+
+(defn untrack-overlay!
+  "Undo `track-overlay!`: a discarded overlay's nodes are garbage at once."
+  [parent cell]
+  (when-let [overlays (:overlays (:storage parent))]
+    (swap! overlays (fn [refs] (filterv #(when-let [live (weak-deref %)]
+                                           (not (identical? cell live)))
+                                        refs))))
+  nil)
+
+(defn- overlay-systems
+  "The systems live overlays of `storage`'s handle hold: each one's writable system and the
+   parent value it reads and merges from."
+  [storage]
+  (when-let [overlays (:overlays storage)]
+    (into [] (comp (keep weak-deref) (mapcat (fn [cell] [@cell (::parent (meta cell))])))
+          @overlays)))
+
+(defn overlay-heads
+  "What the live overlays of `storage`'s handle have flushed, on every branch they have:
+   `:roots` (nodes) and commit `:tips`, for GC to mark along with the store's own heads."
+  [storage]
+  (let [systems (overlay-systems storage)
+        heads   (for [sys systems
+                      head (some-> sys :kv-store ::overlay :cells deref vals)
+                      :when (map? head)]                 ; the registry cell is a set
+                  head)]
+    ;; a root that is a set is a fork point, whose state `overlay-snapshots` names
+    {:roots (into [] (comp (mapcat head-roots) (remove set?)) heads)
+     :tips  (into [] (keep :commit) (concat systems heads))}))
+
+(defn overlay-snapshots
+  "Snapshot ids naming the value every live overlay of `storage`'s handle is at, flushed or
+   not, and the parent value it came from, for GC to retain. `snapshot` is the type's
+   `system -> (async id)`. (async+sync)"
+  [storage snapshot opts]
+  (async+sync (:sync? opts)
+              (async
+               (loop [systems (seq (overlay-systems storage)) ids []]
+                 (if systems
+                   ;; a buffer of our own: the overlay may be flushing meanwhile
+                   (let [system (assoc-in (first systems) [:storage :pending] (atom nil))]
+                     (recur (next systems) (conj ids (await (snapshot system)))))
+                   ids)))))
 
 (defn- sweep-store-id [{:keys [kv-store store-config]}]
   (when kv-store
@@ -918,6 +1074,9 @@
    set of deleted keys. (async+sync)"
   ([kv-store roots] (gc! kv-store roots {} {}))
   ([kv-store roots config opts]
+   (when (::overlay kv-store)
+     (throw (ex-info "GC runs on the parent: an overlay does not hold the store's heads"
+                     {:type ::gc-in-overlay})))
    (let [opts (t/async-gc-opts "durable/gc!" opts)]
      (async+sync (:sync? opts)
                  (async
@@ -1077,6 +1236,100 @@
                      (let [merged (assoc this :adds ca :removals cr :dirty true)]
                        (if (:flush? opts true) (await (two-half-flush! merged opts)) merged))))))))
 
+;; ---- merging an overlay down: a join over what the branch durably holds by then ----
+
+(defn single-root-flush!
+  "Persist a single-root CRDT's current branch into its head cell (root fused, children
+   written); clear `:dirty?`. A no-op when not dirty. (async+sync)"
+  [{:keys [root branch storage kv-store dirty? commit config] :as this} opts]
+  (async+sync (:sync? opts)
+              (async
+               (if dirty?
+                 (let [{:keys [root-node]} (await (flush-set-fused! root storage opts))]
+                   (await (save-head! kv-store branch {:root root-node :commit commit} config opts))
+                   (assoc this :dirty? false))
+                 this))))
+
+(defn- halves [sys] (if (contains? sys :root) [:root] [:adds :removals]))
+(defn- dirty-key [sys] (if (contains? sys :root) :dirty? :dirty))
+
+(defn- set-size
+  "Element count of `s`; on cljs `count` cannot await the nodes of a restored set. (async+sync)"
+  [s opts]
+  (async+sync (:sync? opts)
+              (async #?(:clj (count s) :cljs (await (btset/$count s opts))))))
+
+(defn- size
+  "Elements in all of `sys`'s sets. They only grow: of two values one of which holds all of
+   the other, equal sizes mean equal values. (async+sync)"
+  [sys opts]
+  (async+sync (:sync? opts)
+              (async
+               (loop [ks (seq (halves sys)) n 0]
+                 (if ks
+                   (recur (next ks) (+ n (await (set-size (get sys (first ks)) opts))))
+                   n)))))
+
+(defn- at-head
+  "`sys` with the content of head value `head`. (sync — a lazy restore)"
+  [{:keys [comparator storage] :as sys} head opts]
+  (reduce (fn [acc k] (assoc acc k (restore-fused comparator (get head k) storage opts)))
+          sys (halves sys)))
+
+(defn- join-tips
+  "The tip of a branch that takes in both commits `a` and `b`: the later one when it descends
+   from the other, else a merge commit of `sys`'s value over both. (async+sync)"
+  [{:keys [kv-store storage config] :as sys} a b opts]
+  (async+sync (:sync? opts)
+              (async
+               (cond
+                 (or (nil? b) (= a b)) a
+                 (nil? a)              b
+                 (await (commit-ancestor? kv-store storage config a b opts)) b
+                 (await (commit-ancestor? kv-store storage config b a opts)) a
+                 :else
+                 (let [addrs  (loop [ks (seq (halves sys)) acc {}]
+                                (if ks
+                                  (recur (next ks)
+                                         (assoc acc (first ks)
+                                                (str (await (materialize-root! (get sys (first ks)) storage opts)))))
+                                  acc))
+                       commit (make-commit (if (contains? sys :root) (:root addrs) addrs) #{a b})]
+                   (await (append-commit! kv-store commit opts))
+                   (:id commit))))))
+
+(defn merge-overlay!
+  "Join `other`, an overlay's system, into `parent`, the value the overlay was taken from,
+   AND into what `parent`'s branch durably holds by now: the head cell is overwritten, not
+   merged, so a join over the value alone would drop what was written since the fork. For a
+   parent that is itself an overlay's system the head is that overlay's own. The branch's
+   commits are kept the same way (see `join-tips`).
+
+   Returns `parent` UNCHANGED if there was nothing to take in, and writes the head only if
+   it lacks something. Like every write to a head, one from another handle that lands
+   between the read here and the flush is lost. (async+sync)"
+  [{:keys [kv-store branch config commit] :as parent} other opts]
+  (async+sync (:sync? opts)
+              (async
+               (if-not kv-store
+                 (await (c/-join parent other opts))
+                 (let [value-only (assoc opts :flush? false)
+                       head    (await (load-head kv-store (or branch :main) config opts))
+                       stored  (at-head parent head opts)
+                       joined  (await (c/-join parent stored value-only))
+                       joined  (await (c/-join joined other value-only))
+                       tip     (await (join-tips joined commit (:commit head) opts))
+                       behind? (or (not= tip (:commit head))
+                                   (not= (await (size stored opts)) (await (size joined opts))))
+                       dirty   (dirty-key parent)]
+                   (if (and (identical? joined parent) (= tip commit) (not behind?) (not (dirty parent)))
+                     parent
+                     (let [merged (assoc joined :commit tip dirty behind?)]
+                       (cond
+                         (not (:flush? opts true)) merged
+                         (contains? merged :root)  (await (single-root-flush! merged opts))
+                         :else                     (await (two-half-flush! merged opts))))))))))
+
 ;; ---- two-half branch ops (parallel to the G-Set; store-backed) ----
 
 (defn two-half-branches [{:keys [kv-store config]} opts] (load-branches kv-store config opts))
@@ -1113,10 +1366,10 @@
 (defn two-half-merge!
   "Branch-merge: union another branch's halves into the current branch + author a MERGE commit
    (parents = both branch tips). (async+sync)"
-  [{:keys [adds removals commit comparator storage kv-store config] :as this} source opts]
+  [{:keys [adds removals commit comparator storage kv-store] :as this} source opts]
   (async+sync (:sync? opts)
               (async
-               (let [h      (await (load-head kv-store source config opts))
+               (let [h      (await (load-source-head this source opts))
                      a'     (await (set-union adds (restore-fused comparator (:adds h) storage opts) comparator opts))
                      r'     (await (set-union removals (restore-fused comparator (:removals h) storage opts) comparator opts))
                      a-addr (str (await (materialize-root! a' storage opts)))
@@ -1139,11 +1392,13 @@
                 (async
                  (await (two-half-flush! this opts))
                  (let [branches (await (load-branches kv-store config opts))
-                       held (await (retained-crdt-mark kv-store snapshot-ids true opts))
+                       overlays (await (overlay-snapshots storage #(two-half-snapshot-id % opts) opts))
+                       held (await (retained-crdt-mark kv-store (into overlays snapshot-ids) true opts))
+                       {:keys [roots tips]} (overlay-heads storage)
                        ;; enumerate EVERY branch's head (both halves + tip) — else GC sweeps a
                        ;; sibling branch's live nodes.
                        {:keys [roots tips handles]}
-                       (loop [bs (seq branches) roots [] tips [] handles #{}]
+                       (loop [bs (seq branches) roots roots tips tips handles #{}]
                          (if-let [branch (first bs)]
                            (let [h (await (load-head kv-store branch config opts))
                                  a (await (head-address (:adds h) storage comparator opts))

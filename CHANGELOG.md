@@ -21,6 +21,36 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Fixed
 
+- `merge-down!` of a durable CRDT's overlay no longer drops what the parent wrote
+  after the overlay was taken. It joined into the parent value forked from and
+  overwrote the branch head with that, elements, removals and commits alike. It
+  now also joins what the parent's branch durably holds by then, so overlays of
+  one parent can be merged one after another. The branch keeps its later tip; if
+  the value forked from has commits the branch lacks, a merge commit names both.
+- Geschichte `merge-down!` of an overlay on another logical ref than the parent
+  has checked out no longer resets the parent's current ref to it. A
+  fast-forward moves only that ref; one that diverged is refused with
+  `:type :geschichte/diverged-ref` until the parent checks it out.
+- A Geschichte `merge!` or `merge-down!` that fails half way takes back the merge
+  it prepared, which had blocked later ones as a dirty worktree, and removes its
+  temporary ref.
+- Geschichte `merge-down!` with `:force?` no longer drops commits the parent made
+  after the overlay forked, nor moves its branch back when the overlay has no
+  commits. It merges three-way like an unforced one and resolves conflicting
+  paths to the overlay's side. `:commit` selects what to merge the same way, and
+  merging what the parent already has writes nothing.
+- Overlays of the durable CRDTs no longer write their parent's branch heads. A
+  write, `flush!`, `commit!`, `branch!` or `delete-branch!` in an overlay, or a
+  write on its `overlay-value`, was found after reopening the store even when
+  the overlay had been discarded, and in `:following` mode it replaced the
+  parent's elements. An overlay now has branch heads of its own, in memory, and
+  only `merge-down!` reaches the parent's. A flush in an overlay can no longer
+  drop nodes the parent is flushing at the same time.
+- GC run through a CRDT's handle spares what live overlays taken from it hold.
+  GC through an overlay's own system is refused.
+- ClojureScript: writing one half of an OR-Set, 2P-Set or OR-Map right after
+  opening its store saved the other half as empty (removed elements came back),
+  and `snapshot-id` right after opening stored nothing under the id it returned.
 - Datahike `common-ancestor` returns the lowest common ancestor. After a branch
   forked earlier had merged, the walk could meet that branch's older fork point
   (a parent of its merge commit) first and return it as the merge base of a

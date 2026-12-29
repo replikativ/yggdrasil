@@ -238,8 +238,10 @@
   ([kv-store] (create-storage kv-store {}))
   ([kv-store {:keys [settings content-addressed?]
               :or {content-addressed? true}}]
-   (->KonserveStorage kv-store (or settings (default-settings))
-                      (atom empty-cache) (atom {}) content-addressed? (atom nil))))
+   ;; `:overlays` — weak references to the live overlays, kept by `convergent.durable` for GC
+   (assoc (->KonserveStorage kv-store (or settings (default-settings))
+                             (atom empty-cache) (atom {}) content-addressed? (atom nil))
+          :overlays (atom []))))
 
 (defn node-address
   "The content-address of a PSS node — the hasch of its canonical projection, i.e. the

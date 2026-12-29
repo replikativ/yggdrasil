@@ -18,6 +18,7 @@
   (:refer-clojure :exclude [await ancestors])
   (:require [clojure.set :as set]
             [clojure.string :as str]
+            [datahike.api :as d]
             [geschichte.async :as execution]
             [geschichte.bytes :as gbytes]
             [geschichte.diff :as gdiff]
@@ -219,6 +220,79 @@
 
 (declare ->GeschichteSystem)
 
+(defn- take-theirs
+  "`plan` with every conflicting path resolved to the side merged in, a deletion
+  included. What the other side changed elsewhere stays in the merge."
+  [{:keys [conflicts] :as plan}]
+  (-> (reduce-kv (fn [plan path {:keys [theirs]}]
+                   ;; a side without the path is a marker, not an entry
+                   (if (map? theirs)
+                     (assoc-in plan [:tree path] theirs)
+                     (update plan :tree dissoc path)))
+                 plan conflicts)
+      (assoc :conflicts {} :clean? true)))
+
+(defn- transact! [conn tx-data]
+  (execution/io-result #?(:clj (d/transact conn tx-data)
+                          :cljs (d/transact! conn tx-data))
+                       execution/default-opts))
+
+(defn- settle!
+  "Return once every write already handed to `conn` has landed. A call that failed
+  waiting for its write (an interrupt, say) may still have it queued."
+  [conn]
+  (transact! conn []))
+
+(defn- pending-merge
+  "Id of the commit a prepared merge names as its second parent, or nil."
+  [conn]
+  (d/q '[:find ?id .
+         :where
+         [_ :geschichte.repo/merge-parent ?commit]
+         [?commit :geschichte.commit/id ?id]]
+       @conn))
+
+(defn- undo-prepared-merge!
+  "Take back the merge `plan` prepared in `conn`, unless it was committed or never
+  prepared. Preparing required a clean worktree, so HEAD's tree is what was there."
+  [conn {:keys [ours theirs]}]
+  (platform-async
+   (await (settle! conn))
+   (when (and (= theirs (pending-merge conn))
+              (= ours (:geschichte.commit/id (head conn))))
+     (await (repo/checkout! conn (repo/current-ref conn) {:force? true}))
+     (await (transact! conn [[:db/retract
+                              (:db/id (query/repository @conn))
+                              :geschichte.repo/merge-parent
+                              [:geschichte.commit/id theirs]]])))))
+
+(defn- commit-plan!
+  "Commit a merge plan on `conn`'s current ref, or throw leaving `conn` as it was.
+  Geschichte prepares a merge and commits it in two writes."
+  [conn {:keys [ours theirs clean? conflicts baseless?] :as plan} opts]
+  (platform-async
+   (when baseless?
+     (throw (ex-info "Geschichte commits have no common ancestor"
+                     {:ours ours :theirs theirs})))
+   (when-not clean?
+     (throw (ex-info "Geschichte merge has unresolved conflicts"
+                     {:type :geschichte/merge-conflict
+                      :conflicts conflicts})))
+   (let [earlier (pending-merge conn)
+         failure (try
+                   (await (repo/prepare-merge! conn plan))
+                   (await (repo/commit! conn {:message (:message opts)
+                                              :author (or (:author opts) "unknown")
+                                              :time (:time opts)}))
+                   nil
+                   (catch #?(:clj Throwable :cljs :default) error error))]
+     (when failure
+       (when-not earlier                ; one prepared by someone else is theirs
+         (try (await (undo-prepared-merge! conn plan))
+              (catch #?(:clj Throwable :cljs :default) error
+                #?(:clj (.addSuppressed ^Throwable failure error) :cljs error))))
+       (throw failure)))))
+
 (defn- reachable?
   "Whether `target` is `from` or one of its ancestors in `commits`."
   [commits from target]
@@ -233,6 +307,30 @@
 (defn- ref-target [refs ref]
   (let [t (get refs ref)]
     (if (map? t) (:geschichte.commit/id t) t)))
+
+(defn- merge-diverged!
+  "Merge the workspace commit `tip` into the parent's current ref three-way, as
+  `merge!` does for branches. Its history travels under a temporary ref, gone
+  again whatever the outcome."
+  [pconn wconn tip opts]
+  (platform-async
+   (let [tmp (str "refs/heads/ygg-merge-down-" (random-uuid))
+         failure (try
+                   (await (workspace/publish! pconn wconn {:ref tmp :commit tip :create? true}))
+                   (let [plan (await (merge-plan pconn (head pconn) (repo/commit-by-id pconn tip)))]
+                     (await (commit-plan! pconn
+                                          (cond-> plan (:force? opts) take-theirs)
+                                          opts)))
+                   nil
+                   (catch #?(:clj Throwable :cljs :default) error error))
+         cleanup-failure (try
+                           (when failure (await (settle! pconn)))
+                           (when (contains? (repo/refs pconn) tmp)
+                             (await (repo/delete-branch! pconn tmp {:force? true})))
+                           nil
+                           (catch #?(:clj Throwable :cljs :default) error error))]
+     (when-let [error (or failure cleanup-failure)]
+       (throw error)))))
 
 (defrecord GeschichteOverlay
            [parent local-writes workspace-branch base-snapshot mode owned-conn cleanup-owner]
@@ -258,38 +356,49 @@
                          {:status parent-status})))
        (let [pconn (:conn parent)
              wconn (:conn @local-writes)
-             ref (or (:ref opts) (repo/current-ref wconn))
-             canonical (ref-target (repo/refs pconn) ref)
-             tip (ref-target (repo/refs wconn) ref)]
-         (if (or (:force? opts) (:commit opts) (nil? canonical) (nil? tip)
-                 (reachable? (commit-index wconn) tip canonical))
-           (let [{:keys [new]}
-                 (await (workspace/publish! pconn wconn
-                                            (select-keys opts [:ref :commit :force?])))]
+             ref (if (:ref opts) (branch-ref (:ref opts)) (repo/current-ref wconn))
+             parent-ref (repo/current-ref pconn)
+             wrefs (repo/refs wconn)
+             prefs (repo/refs pconn)
+             canonical (ref-target prefs ref)
+             tip (if-let [commit (:commit opts)]
+                   (if (map? commit) (:geschichte.commit/id commit) commit)
+                   (ref-target wrefs ref))]
+         (cond
+           ;; Nothing to merge: the parent's ref has the tip already, or the
+           ;; overlay's has no commit at all.
+           (if tip
+             (and canonical (reachable? (commit-index pconn) canonical tip))
+             (and (contains? wrefs ref) (contains? prefs ref)))
+           nil
+
+           ;; A fast-forward; and publish! names what is wrong when there is no
+           ;; such ref or commit to merge. Never `:force?`d: a parent that moves
+           ;; in the meantime fails the publication instead of losing commits.
+           (or (nil? canonical)
+               (not (contains? (commit-index wconn) tip))
+               (reachable? (commit-index wconn) tip canonical))
+           (do
+             (await (workspace/publish! pconn wconn {:ref ref :commit tip}))
              ;; Publication intentionally transfers only immutable history + the
-             ;; canonical ref. A live parent workspace also needs its index/worktree
-             ;; advanced so virtual filesystem readers observe the merge immediately.
-             (await (repo/reset! pconn new {:mode :hard})))
-           ;; The parent advanced since the overlay forked: a fast-forward
-           ;; publication would be refused. Publish the overlay's tip under a
-           ;; temporary ref (transferring its history), then merge it into the
-           ;; parent's branch three-way, as `merge!` does for branches. A
-           ;; conflicting merge is refused before anything but the temporary
-           ;; ref (removed again) has changed.
-           (let [tmp (str "refs/heads/ygg-merge-down-" (random-uuid))
-                 _ (await (workspace/publish! pconn wconn {:ref tmp :commit tip :create? true}))
-                 theirs (repo/commit-by-id pconn tip)
-                 {:keys [clean? conflicts]} (await (merge-plan pconn (head pconn) theirs))]
-             (if-not clean?
-               (do (await (repo/delete-branch! pconn tmp {:force? true}))
-                   (throw (ex-info "Geschichte merge has unresolved conflicts"
-                                   {:type :geschichte/merge-conflict
-                                    :conflicts conflicts})))
-               (do (await (p/merge! (->GeschichteSystem pconn nil) tip
-                                    {:message (or (:message opts)
-                                                  (str "Merge workspace " (branch-name ref)))
-                                     :author (:author opts)}))
-                   (await (repo/delete-branch! pconn tmp {:force? true}))))))))
+             ;; canonical ref. A parent that has this ref checked out also needs
+             ;; its index/worktree advanced so virtual filesystem readers observe
+             ;; the merge immediately. This moves no ref.
+             (when (= ref parent-ref)
+               (await (repo/checkout! pconn ref {:force? true}))))
+
+           ;; The parent advanced since the overlay forked: a three-way merge,
+           ;; which happens in the worktree of the ref it merges into.
+           (not= ref parent-ref)
+           (throw (ex-info "Cannot merge into a diverged ref the parent has not checked out"
+                           {:type :geschichte/diverged-ref
+                            :ref ref :parent-ref parent-ref
+                            :ours canonical :theirs tip}))
+
+           :else
+           (await (merge-diverged! pconn wconn tip
+                                   (update opts :message
+                                           #(or % (str "Merge workspace " (branch-name ref)))))))))
      ;; Spindel/Yggdrasil deliberately calls discard! after merge-down! to
      ;; dispose the overlay. Keep cleanup in that single lifecycle phase; doing
      ;; it here made merge-to-parent! attempt to delete the branch twice.
@@ -536,35 +645,18 @@
            ours (or (head conn)
                     (throw (ex-info "Cannot merge into an empty repository"
                                     {:source source})))
-           {:keys [kind base clean? conflicts baseless?] :as plan}
+           {:keys [kind base] :as plan}
            (await (merge-plan conn ours theirs))]
-       (cond
-         ;; Nothing to do: identical tips, or theirs is already an ancestor of
-         ;; ours. Geschichte's own planner would build an empty merge commit
-         ;; for the second case; a no-op is the honest answer.
-         (or (= kind :up-to-date) (= base (:geschichte.commit/id theirs)))
-         this
-
-         baseless?
-         (throw (ex-info "Geschichte commits have no common ancestor"
-                         {:ours (:geschichte.commit/id ours)
-                          :theirs (:geschichte.commit/id theirs)}))
-
-         (not clean?)
-         (throw (ex-info "Geschichte merge has unresolved conflicts"
-                         {:type :geschichte/merge-conflict
-                          :conflicts conflicts}))
-
-         :else
-         (do (await (repo/prepare-merge! conn plan))
-             (await (repo/commit!
-                     conn {:message (or (:message opts)
-                                        (str "Merge " (if (keyword? source)
-                                                        (name source)
-                                                        (:geschichte.commit/id theirs))))
-                           :author (or (:author opts) "unknown")
-                           :time (:time opts)}))
-             this)))))
+       ;; Nothing to do: identical tips, or theirs is already an ancestor of
+       ;; ours. Geschichte's own planner would build an empty merge commit
+       ;; for the second case; a no-op is the honest answer.
+       (when-not (or (= kind :up-to-date) (= base (:geschichte.commit/id theirs)))
+         (await (commit-plan! conn plan
+                              (update opts :message
+                                      #(or % (str "Merge " (if (keyword? source)
+                                                             (name source)
+                                                             (:geschichte.commit/id theirs))))))))
+       this)))
 
   p/Committable
   (commit! [this] (p/commit! this nil nil))

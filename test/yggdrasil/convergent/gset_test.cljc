@@ -225,3 +225,17 @@
           b (<? (g/gset "b" {:store-config (file-cfg)} {:sync? sync?}))
           b (<? (g/merge-peer! b a))]
       (is (= elems (<? (g/elements b))) "peer received every element (all tree nodes shipped)"))))
+
+;; REGRESSION (cljs): exporting a set not read since it was opened stored nil under its
+;; root's address, so the id returned named nothing once the head had moved on.
+(deftest-async a-snapshot-of-a-freshly-opened-set-resolves
+  (testing "snapshot-id right after a reopen, then advance the head, then read it cold"
+    (let [sc   (file-cfg)
+          opts {:sync? sync?}
+          _    (<? (g/conj (<? (g/gset "kb" {:store-config sc} opts)) :p))
+          re   (<? (g/gset "kb" {:store-config sc} opts))
+          snap (<? (p/snapshot-id re))
+          _    (<? (g/conj re :q))
+          cold (<? (g/gset "kb" {:store-config sc} opts))
+          els  (<? (p/as-of cold snap))]
+      (is (= #{:p} els)))))

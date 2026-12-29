@@ -13,6 +13,13 @@
    (this) = a transient ISOLATED WORKSPACE with a fork→merge-down/discard
    lifecycle (the spindel-fork model). Complementary, not redundant.
 
+   ISOLATED up to the store: until `merge-down!`, nothing done in or through an overlay
+   changes what reopening the parent's store gives. The overlay's system has branch
+   heads of its own (`durable/isolate`): `flush!`, `commit!`, `branch!`, `checkout`,
+   `merge!` work on those, in memory, and go away with the overlay. Only the parent can
+   run a GC; run through the handle the overlay was taken from, it spares what live
+   overlays hold.
+
    `mode :frozen` (isolate at the current value) is the proven path. The
    live-tracking modes `:following`/`:gated` are thin here — `advance!` re-joins
    the parent's current state into the overlay; the sequence-lock/gated machinery
@@ -21,6 +28,7 @@
   (:require [yggdrasil.protocols :as p]
             [yggdrasil.types :as t]
             [yggdrasil.convergent :as c]
+            [yggdrasil.convergent.durable :as d]
             #?(:clj  [is.simm.partial-cps.async :refer [async await]]
                :cljs [is.simm.partial-cps.async :refer [await]])
             #?(:clj [yggdrasil.macros :refer [async+sync]]))
@@ -49,6 +57,15 @@
   [overlay]
   @(:local-writes overlay))
 
+(defn- seat
+  "What the overlay `ov`, now holding `current`, holds for `system`: a convergent one
+   gets the overlay's isolation if it was not derived from `current`. The other overlay
+   kinds hold a system on a branch of its own, which is isolated already."
+  [ov system current]
+  (if (instance? #?(:clj yggdrasil.types.Overlay :cljs t/Overlay) ov)
+    (d/isolate-like system current)
+    system))
+
 (defn reseat-overlay!
   "Replace the overlay's isolated writable system with `system` — a DIRECT re-seat
    (no mutator). Supported API for callers that have ALREADY computed the new
@@ -57,7 +74,7 @@
    from the `:local-writes` field shape — do NOT `(reset! (:local-writes ov) …)`
    directly. Returns the overlay."
   [overlay system]
-  (reset! (:local-writes overlay) system)
+  (swap! (:local-writes overlay) #(seat overlay system %))
   overlay)
 
 (defn overlay-swap!
@@ -80,7 +97,7 @@
                (let [cell (:local-writes ov)]
                  (loop []
                    (let [cur @cell
-                         new (await (f cur))]
+                         new (seat ov (await (f cur)) cur)]
                      (if (compare-and-set! cell cur new)
                        ov
                        (recur))))))))
@@ -95,7 +112,7 @@
                 concurrent evolution (the spindel OverlayBackend semantics)."
   [parent mode local-writes-system]
   (t/->Overlay (str (random-uuid)) parent (or mode :frozen) nil
-               (atom local-writes-system) (t/now-ms)))
+               (d/track-overlay! parent (atom (d/isolate local-writes-system))) (t/now-ms)))
 
 (defn overlay-value
   "The overlay's current EFFECTIVE system (read its value with the parent's
@@ -110,7 +127,10 @@
     (async+sync (:sync? c/default-opts)
                 (async
                  (if (= :following (:mode ov))
-                   (await (c/-join parent @(:local-writes ov)))
+                   ;; a READ: joined on an isolated view of the parent and not flushed, so
+                   ;; neither it nor a write on its result moves the parent's durable head
+                   (await (c/-join (d/isolate parent) @(:local-writes ov)
+                                   (assoc c/default-opts :flush? false)))
                    @(:local-writes ov))))))
 
 ;; The overlay-SIDE methods are generic — they only use the parent's convergent
@@ -149,8 +169,9 @@
                             (recur)))))
                     ov)))))
 
-  ;; push the overlay's isolated state back into the parent (convergent join).
-  ;; Returns the merged parent (value-semantic).
+  ;; push the overlay's isolated state back into the parent: a convergent join of the
+  ;; overlay, the parent value it was taken from, and what the parent's branch durably
+  ;; holds by now (`durable/merge-overlay!`). Returns the merged parent (value-semantic).
   (merge-down!
     ([ov] (p/merge-down! ov c/default-opts))
     ([ov opts]
@@ -160,9 +181,9 @@
      (let [opts   (merge c/default-opts opts)
            parent (:parent ov)]
        (async+sync (:sync? opts)
-                   (async (await (c/-join parent @(:local-writes ov) opts)))))))
+                   (async (await (d/merge-overlay! parent @(:local-writes ov) opts)))))))
 
-  ;; abandon the overlay — its isolated nodes become orphans reclaimed by GC.
+  ;; abandon the overlay — no head refers to its nodes, so GC reclaims them.
   (discard!
-    ([ov] nil)
-    ([ov _opts] nil)))
+    ([ov] (p/discard! ov nil))
+    ([ov _opts] (d/untrack-overlay! (:parent ov) (:local-writes ov)))))
