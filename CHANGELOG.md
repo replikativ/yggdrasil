@@ -21,6 +21,11 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Fixed
 
+- Geschichte `merge-down!` with `:force?` no longer drops commits the parent made
+  after the overlay forked, nor moves its branch back when the overlay has no
+  commits. It merges three-way like an unforced one and resolves conflicting
+  paths to the overlay's side. `:commit` selects what to merge the same way, and
+  merging what the parent already has writes nothing.
 - Overlays of the durable CRDTs no longer write their parent's branch heads. A
   write, `flush!`, `commit!`, `branch!` or `delete-branch!` in an overlay, or a
   write on its `overlay-value`, was found after reopening the store even when

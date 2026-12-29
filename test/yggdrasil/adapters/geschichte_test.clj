@@ -355,6 +355,136 @@
           (is (not-any? #(str/includes? % "ygg-merge-down") (keys (repo/refs conn)))))
         (p/discard! producer {})))))
 
+(defn- log-messages [conn]
+  (mapv :geschichte.commit/message (repo/log conn {:limit 100})))
+
+(defn- files [conn]
+  (into (sorted-map) (map (fn [path] [path (text (repo/read conn path))]))
+        (keys (query/worktree @conn))))
+
+(defn- logical-view
+  "Everything a reader of the repository sees, without the physical commit."
+  [conn]
+  (let [db @conn]
+    {:refs (query/refs db) :current (query/current-ref db) :work (query/worktree db)
+     :index (query/stage db) :pending (:geschichte.repo/merge-parent (query/repository db))}))
+
+(defn- with-overlay
+  "Run `f` with a parent repository holding `base.txt`, its system, an open overlay and
+   the overlay's connection."
+  [f]
+  (with-repo
+    (fn [conn]
+      (commit-file! conn "base.txt" "base\n" "base")
+      (let [system (gy/create conn {:system-name "demo"})
+            child  (p/overlay system {})]
+        (try (f conn system child (gy/connection child))
+             (finally (p/discard! child)))))))
+
+;; `:force?` used to publish the overlay's tip as the parent's branch: every commit the
+;; parent had made since the fork left the branch, and an overlay without commits moved
+;; it back to the fork point.
+(deftest a-forced-merge-down-keeps-the-parent-s-commits
+  (with-overlay
+    (fn [conn _ child fork]
+      (commit-file! conn "parent.txt" "parent\n" "parent 1")
+      (commit-file! conn "both.txt" "parent\n" "parent 2")
+      (commit-file! fork "fork.txt" "fork\n" "fork 1")
+      (commit-file! fork "both.txt" "fork\n" "fork 2")
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unresolved conflicts"
+                            (p/merge-down! child {})))
+      (let [ours   (:geschichte.commit/id (repo/head-commit conn))
+            theirs (:geschichte.commit/id (repo/head-commit fork))]
+        (p/merge-down! child {:force? true :message "forced" :author "me"})
+        (let [head (repo/commit-by-id conn (:geschichte.commit/id (repo/head-commit conn)))]
+          (is (= #{ours theirs} (set (map :geschichte.commit/id (:geschichte.commit/parents head))))
+              "a merge commit of both sides")
+          (is (= ["forced" "me"] ((juxt :geschichte.commit/message :geschichte.commit/author) head))))
+        (is (= #{"forced" "parent 1" "parent 2" "fork 1" "fork 2" "base"} (set (log-messages conn))))
+        (is (= {"base.txt" "base\n" "parent.txt" "parent\n" "fork.txt" "fork\n" "both.txt" "fork\n"}
+               (files conn))
+            "only the conflicting path is the overlay's")
+        (is (:clean? (repo/status conn)))
+        (is (= #{"refs/heads/main"} (set (keys (repo/refs conn)))))))))
+
+(deftest a-forced-merge-down-takes-the-overlay-s-side-of-every-kind-of-conflict
+  (with-repo
+    (fn [conn]
+      (doseq [path ["edited" "deleted-in-fork" "deleted-in-parent" "untouched"]]
+        (commit-file! conn path "one\ntwo\nthree\n" path))
+      (let [child (p/overlay (gy/create conn {:system-name "demo"}) {})
+            fork  (gy/connection child)]
+        (commit-file! conn "edited" "one\nPARENT\nthree\n" "p edits")
+        (commit-file! conn "deleted-in-fork" "one\ntwo\nPARENT\n" "p edits what the fork deletes")
+        (delete-file! conn "deleted-in-parent" "p deletes")
+        (commit-file! conn "added" "parent\n" "p adds")
+        (commit-file! fork "edited" "one\nFORK\nthree\n" "f edits")
+        (delete-file! fork "deleted-in-fork" "f deletes")
+        (commit-file! fork "deleted-in-parent" "FORK\ntwo\nthree\n" "f edits what the parent deletes")
+        (commit-file! fork "added" "fork\n" "f adds")
+        (p/merge-down! child {:force? true})
+        (p/discard! child)
+        (is (= {"edited" "one\nFORK\nthree\n"
+                "deleted-in-parent" "FORK\ntwo\nthree\n"
+                "added" "fork\n"
+                "untouched" "one\ntwo\nthree\n"}
+               (files conn)))
+        (is (every? (set (log-messages conn)) ["p edits" "p deletes" "p adds" "f edits" "f adds"]))))))
+
+(deftest merging-down-nothing-changes-nothing
+  (testing "the overlay has no commit the parent's branch lacks, forced or not"
+    (doseq [opts [{} {:force? true}]]
+      (with-overlay
+        (fn [conn _ child _]
+          (testing "the parent has not moved"
+            (let [before (d/commit-id @conn)]
+              (p/merge-down! child opts)
+              (is (= before (d/commit-id @conn)) (str opts " writes nothing"))))
+          (commit-file! conn "parent.txt" "parent\n" "parent")
+          (let [before (d/commit-id @conn) view (logical-view conn)]
+            (p/merge-down! child opts)
+            (is (= view (logical-view conn)) (str opts))
+            (is (= before (d/commit-id @conn)) (str opts " writes nothing")))))))
+  (testing "an overlay already merged"
+    (with-overlay
+      (fn [conn _ child fork]
+        (commit-file! conn "parent.txt" "parent\n" "parent")
+        (commit-file! fork "fork.txt" "fork\n" "fork")
+        (p/merge-down! child)
+        (commit-file! conn "later.txt" "later\n" "later")
+        (let [view (logical-view conn)]
+          (p/merge-down! child {:force? true})
+          (p/merge-down! child {})
+          (is (= view (logical-view conn))))))))
+
+(deftest merging-down-an-older-commit-does-not-rewind-the-parent
+  (testing "`:commit` names what to merge; one the parent already has is nothing to merge"
+    (with-overlay
+      (fn [conn _ child fork]
+        (let [first-id (commit-file! fork "one.txt" "1\n" "one")]
+          (commit-file! fork "two.txt" "2\n" "two")
+          (p/merge-down! child {:commit first-id})
+          (is (= ["one" "base"] (log-messages conn)) "only up to the named commit")
+          (p/merge-down! child)
+          (is (= ["two" "one" "base"] (log-messages conn)))
+          (doseq [opts [{:commit first-id} {:commit first-id :force? true}]]
+            (p/merge-down! child opts)
+            (is (= ["two" "one" "base"] (log-messages conn)) (str opts))))))))
+
+(deftest unrelated-histories-are-refused-also-when-forced
+  (with-repo
+    (fn [conn]
+      (let [child (p/overlay (gy/create conn {:system-name "demo"}) {})
+            fork  (gy/connection child)]
+        (commit-file! conn "parent.txt" "parent\n" "parent root")
+        (commit-file! fork "fork.txt" "fork\n" "fork root")
+        (doseq [opts [{} {:force? true}]]
+          (let [view (logical-view conn)]
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no common ancestor"
+                                  (p/merge-down! child opts)))
+            (is (= view (logical-view conn)) (str opts))))
+        (p/discard! child)))))
+
 ;; ============================================================
 ;; Snapshotable / Graphable
 ;; ============================================================
