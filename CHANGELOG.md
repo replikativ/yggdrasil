@@ -21,6 +21,15 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Fixed
 
+- Overlays of the durable CRDTs no longer write their parent's branch heads. A
+  write, `flush!`, `commit!`, `branch!` or `delete-branch!` in an overlay, or a
+  write on its `overlay-value`, was found after reopening the store even when
+  the overlay had been discarded, and in `:following` mode it replaced the
+  parent's elements. An overlay now has branch heads of its own, in memory, and
+  only `merge-down!` reaches the parent's. A flush in an overlay can no longer
+  drop nodes the parent is flushing at the same time.
+- GC run through a CRDT's handle spares what live overlays taken from it hold.
+  GC through an overlay's own system is refused.
 - ClojureScript: writing one half of an OR-Set, 2P-Set or OR-Map right after
   opening its store saved the other half as empty (removed elements came back),
   and `snapshot-id` right after opening stored nothing under the id it returned.

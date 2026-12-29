@@ -54,6 +54,13 @@ This document is the catalog. For CDVCS specifically see
   multiple-head state), and a heterogeneous composite is conflict-free only if all
   its sub-systems are.
 
+- **An overlay is isolated up to the store.** `p/overlay` gives a workspace over the same
+  store with branch heads of its own, in memory: `flush!`, `commit!`, `branch!`, `checkout`
+  and `merge!` inside it work on those, so until `merge-down!` nothing done in or through an
+  overlay changes what reopening the parent's store gives, in any mode. An overlay ends with
+  the process; only `merge-down!` makes its elements durable. `merge!` of the branch both
+  are on takes in the parent's current durable state.
+
 ## The catalog
 
 | CRDT | ns | value | reads like |

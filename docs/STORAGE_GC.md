@@ -62,6 +62,11 @@ with a supported adapter, including the durable CRDTs.
   snapshots for reclamation through a composite, register the composite
   snapshots that refer to them.
 
+A live CRDT overlay has no head in the store. A sweep run through the handle the overlay
+was taken from spares what it holds; through another handle or process, keep the window
+longer than the overlay lives or retain its `snapshot-id`. GC through an overlay's own
+system is refused.
+
 Use one Konserve store per independently swept durable CRDT. Share a store only
 through an owning composite that opens its children on the shared handle and
 sweeps once over their combined marks, including its index and manifest. The
