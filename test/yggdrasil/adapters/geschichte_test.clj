@@ -61,6 +61,11 @@
     {:config (:config db) :head (p/snapshot-id (gy/create conn))
      :refs (query/refs db) :work (query/worktree db) :index (query/stage db)}))
 
+(defn- physical-checkpoint [db]
+  {:version 1 :kind :datahike :commit (d/commit-id db)
+   :source {:store (get-in db [:config :store :id])
+            :repository (:geschichte.repo/id (query/repository db))}})
+
 (deftest historical-overlay-owns-one-private-workspace-and-leaves-parent-unchanged
   (with-repo
     (fn [conn]
@@ -485,6 +490,189 @@
             (is (= view (logical-view conn)) (str opts))))
         (p/discard! child)))))
 
+;; A merge takes commits. Files the overlay had not committed were left out without a word,
+;; and lost with the overlay when the caller discarded it after the merge.
+(defn- unstage! [conn path]
+  (repo/restore-paths! conn [path] {:source :empty :staged? true :worktree? false}))
+
+(defn- commit-only!
+  "Commit `path` alone; other changes stay as they are."
+  [conn path content]
+  (repo/write! conn path (->bytes content))
+  (repo/stage! conn [path])
+  (repo/commit! conn {:message path :author "test"}))
+
+(defn- is-refused
+  "Merging `child` down is refused for `paths` and writes nothing to the parent."
+  [conn child opts paths label]
+  (let [view (logical-view conn) commit (d/commit-id @conn)
+        error (try (p/merge-down! child opts) nil (catch Exception e (ex-data e)))]
+    (is (= {:type :geschichte/uncommitted-changes :paths paths} (select-keys error [:type :paths]))
+        label)
+    (is (= view (logical-view conn)) label)
+    (is (= commit (d/commit-id @conn)) label)))
+
+(def ^:private uncommitted-changes
+  "Changes to a workspace holding `base.txt`: `[label change! path]`."
+  [["added" #(repo/write! % "new.txt" (->bytes "new\n")) "new.txt"]
+   ["added and staged" #(do (repo/write! % "new.txt" (->bytes "new\n")) (repo/stage-all! %)) "new.txt"]
+   ["changed" #(repo/write! % "base.txt" (->bytes "changed\n")) "base.txt"]
+   ["changed and staged" #(do (repo/write! % "base.txt" (->bytes "changed\n")) (repo/stage-all! %)) "base.txt"]
+   ["changed again after staging" #(do (repo/write! % "base.txt" (->bytes "staged\n"))
+                                       (repo/stage-all! %)
+                                       (repo/write! % "base.txt" (->bytes "base\n"))) "base.txt"]
+   ["mode changed" #(repo/write! % "base.txt" (->bytes "base\n") {:mode 33261}) "base.txt"]
+   ["deleted" #(repo/remove! % "base.txt") "base.txt"]
+   ["deleted and staged" #(do (repo/remove! % "base.txt") (repo/stage-all! %)) "base.txt"]
+   ["deleted from the index only" #(unstage! % "base.txt") "base.txt"]])
+
+(deftest an-overlay-with-uncommitted-files-is-not-merged-down
+  (doseq [[label change! path] uncommitted-changes
+          [state prepare!] {"without commits" (fn [_ _])
+                            "fast-forward"    (fn [_ fork] (commit-file! fork "fork.txt" "fork\n" "fork"))
+                            "diverged"        (fn [conn fork]
+                                                (commit-file! conn "parent.txt" "parent\n" "parent")
+                                                (commit-file! fork "fork.txt" "fork\n" "fork"))}]
+    (testing (str label ", " state)
+      (with-overlay
+        (fn [conn _ child fork]
+          (prepare! conn fork)
+          (change! fork)
+          (let [work (logical-view fork)
+                tip  (:geschichte.commit/id (repo/head-commit fork))]
+            (doseq [opts [nil {} {:force? true} {:commit tip} {:ref "main"}]]
+              (is-refused conn child opts [path] (str opts)))
+            (is (= work (logical-view fork)) "the overlay is as it was"))
+          (testing "committed, it merges"
+            (repo/stage-all! fork)
+            (when (seq (:staged (repo/status fork)))
+              (repo/commit! fork {:message "the rest" :author "test"}))
+            (p/merge-down! child {})
+            (is (= (merge (files fork) (when (= state "diverged") {"parent.txt" "parent\n"}))
+                   (files conn)))
+            (is (:clean? (repo/status conn)))))))))
+
+(deftest an-overlay-reset-after-a-refusal-merges-its-commits
+  (with-overlay
+    (fn [conn _ child fork]
+      (commit-file! fork "fork.txt" "fork\n" "fork")
+      (repo/write! fork "fork.txt" (->bytes "later\n"))
+      (is-refused conn child {} ["fork.txt"] "changed after the commit")
+      (repo/reset! fork (repo/head-commit fork) {:mode :hard})
+      (p/merge-down! child {})
+      (is (= {"base.txt" "base\n" "fork.txt" "fork\n"} (files conn))))))
+
+(deftest discarding-an-overlay-still-drops-uncommitted-files
+  (with-overlay
+    (fn [conn _ child fork]
+      (repo/write! fork "new.txt" (->bytes "new\n"))
+      (let [view (logical-view conn)]
+        (p/discard! child)
+        (is (= view (logical-view conn)))))))
+
+(deftest ignored-files-do-not-refuse-a-merge-down
+  (with-repo
+    (fn [conn]
+      (commit-file! conn "build/kept.txt" "kept\n" "tracked before it was ignored")
+      (commit-file! conn ".gitignore" "build/\n" "ignore")
+      (let [child (p/overlay (gy/create conn) {})
+            fork  (gy/connection child)]
+        (commit-only! fork "fork.txt" "fork\n")
+        (repo/write! fork "build/out.txt" (->bytes "out\n"))
+        (testing "a tracked file counts although a rule matches it"
+          (repo/write! fork "build/kept.txt" (->bytes "changed\n"))
+          (is-refused conn child {} ["build/kept.txt"] "tracked")
+          (repo/reset! fork (repo/head-commit fork) {:mode :hard}))
+        (is (= ["build/out.txt"] (:untracked (repo/status fork))))
+        (p/merge-down! child {})
+        (is (= "fork\n" (get (files conn) "fork.txt")))
+        (p/discard! child)))))
+
+;; An overlay starts with the uncommitted files of the workspace it was taken from.
+(defn- with-dirty-parent
+  "Run `f` with a repository that has uncommitted changes of several kinds, an overlay
+   made by `overlay!` from its system and connection, and the overlay's connection."
+  [overlay! f]
+  (with-repo
+    (fn [conn]
+      (doseq [path ["changed" "deleted" "staged" "staged-twice"]]
+        (commit-file! conn path "base\n" path))
+      (doseq [path ["staged" "staged-twice"]]
+        (repo/write! conn path (->bytes "dirty\n")))
+      (repo/stage! conn ["staged" "staged-twice"])
+      (doseq [path ["staged-twice" "changed" "untracked"]]
+        (repo/write! conn path (->bytes "dirty again\n")))
+      (repo/remove! conn "deleted")
+      (let [child (overlay! (gy/create conn) conn)]
+        (try (f conn child (gy/connection child))
+             (finally (p/discard! child)))))))
+
+(def ^:private overlay-with-the-files
+  {"live" (fn [system _] (p/overlay system {}))
+   "checkpoint" (fn [system conn] (p/overlay-at-checkpoint system (physical-checkpoint @conn)))})
+
+(deftest uncommitted-files-an-overlay-only-inherited-do-not-refuse-its-merge
+  (doseq [[label overlay!] overlay-with-the-files
+          commit? [false true]]
+    (testing (str label (when commit? ", with a commit of its own"))
+      (with-dirty-parent overlay!
+        (fn [conn child fork]
+          (is (= {:staged ["staged" "staged-twice"] :unstaged ["changed" "deleted" "staged-twice"]
+                  :untracked ["untracked"]}
+                 (select-keys (repo/status fork) [:staged :unstaged :untracked])))
+          ;; the commit takes what was staged with it, as in Git
+          (when commit? (commit-only! fork "fork.txt" "fork\n"))
+          (let [view (logical-view conn)]
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"dirty parent" (p/merge-down! child {}))
+                "the parent's own files still refuse it")
+            (is (= view (logical-view conn))))
+          (repo/stage-all! conn)
+          (repo/commit! conn {:message "the parent commits its files" :author "test"})
+          (let [before (files conn)]
+            (p/merge-down! child {:force? true})
+            (is (= (cond-> before commit? (assoc "fork.txt" "fork\n" "staged-twice" "dirty\n"))
+                   (files conn)))
+            (is (:clean? (repo/status conn)))))))))
+
+(deftest inherited-files-changed-in-the-overlay-refuse-its-merge
+  (doseq [[label overlay!] overlay-with-the-files
+          [change path change!]
+          [["edited" "untracked" #(repo/write! % "untracked" (->bytes "overlay\n"))]
+           ["edited" "changed" #(repo/write! % "changed" (->bytes "overlay\n"))]
+           ["edited" "staged" #(repo/write! % "staged" (->bytes "overlay\n"))]
+           ["staged" "untracked" #(repo/stage! % ["untracked"])]
+           ["staged" "deleted" #(repo/stage! % ["deleted"])]
+           ["written anew" "deleted" #(repo/write! % "deleted" (->bytes "overlay\n"))]
+           ["removed" "changed" #(repo/remove! % "changed")]
+           ["committed, then taken out of the index" "untracked"
+            #(do (repo/stage! % ["untracked"])
+                 (repo/commit! % {:message "untracked" :author "test"})
+                 (unstage! % "untracked"))]]]
+    (testing (str label ": " path " " change)
+      (with-dirty-parent overlay!
+        (fn [conn child fork]
+          (change! fork)
+          (repo/reset! conn (repo/head-commit conn) {:mode :hard})
+          (repo/remove! conn "untracked")
+          (doseq [opts [{} {:force? true}]]
+            (is-refused conn child opts [path] (str opts))))))))
+
+(deftest a-historical-overlay-with-uncommitted-files-is-not-merged-down
+  (with-repo
+    (fn [conn]
+      (let [first-id (commit-file! conn "base.txt" "base\n" "base")]
+        (commit-file! conn "later.txt" "later\n" "later")
+        (let [child (p/overlay-at (gy/create conn) (str first-id))
+              fork  (gy/connection child)]
+          (p/merge-down! child {})
+          (repo/write! fork "new.txt" (->bytes "new\n"))
+          (is-refused conn child {} ["new.txt"] "historical")
+          (repo/stage-all! fork)
+          (repo/commit! fork {:message "new" :author "test"})
+          (p/merge-down! child {})
+          (is (= {"base.txt" "base\n" "later.txt" "later\n" "new.txt" "new\n"} (files conn)))
+          (p/discard! child))))))
+
 ;; `merge-down!` publishes the ref the overlay is on and then reset the parent's CURRENT
 ;; ref to it, whichever that was: main took over feature's history and lost its own.
 (defn- with-overlay-on-feature
@@ -889,11 +1077,6 @@
         (is (seq (p/conflicts sys :main :side))
             "a real overlap must still reach a person")
         (is (thrown? clojure.lang.ExceptionInfo (p/merge! sys :side)))))))
-
-(defn- physical-checkpoint [db]
-  {:version 1 :kind :datahike :commit (d/commit-id db)
-   :source {:store (get-in db [:config :store :id])
-            :repository (:geschichte.repo/id (query/repository db))}})
 
 (deftest generated-overlay-branches-round-trip-through-edn
   ;; Force the formerly failing prefix while retaining fresh IDs for every
