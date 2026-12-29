@@ -29,23 +29,24 @@
 
 (def ^:private crdts
   "Every overlayable type: how to open it on a store config, write an element, read
-   the elements, flush, sync from another store, and find a merge base."
+   the elements, flush, sync from another store, and find a merge base; and how to
+   remove an element, where the type can."
   [{:type :gset          :open #(g/gset "s" {:store-config %} opts)
     :write g/conj        :read g/elements :flush g/flush! :gc g/gc!
     :peer g/merge-peer!  :base g/merge-base}
    {:type :orset         :open #(o/orset "s" {:store-config %} opts)
-    :write o/conj        :read o/elements :flush o/flush! :gc o/gc!
+    :write o/conj        :remove o/disj   :read o/elements :flush o/flush! :gc o/gc!
     :peer o/merge-peer!  :base o/merge-base}
    {:type :2p-set        :open #(t/twopset "s" {:store-config %} opts)
-    :write t/conj        :read t/elements :flush t/flush! :gc t/gc!
+    :write t/conj        :remove t/disj   :read t/elements :flush t/flush! :gc t/gc!
     :peer t/merge-peer!  :base t/merge-base}
    {:type :ormap         :open #(m/ormap "s" {:store-config %} opts)
     :write (fn ([s x] (m/assoc s x x)) ([s x opts] (m/assoc s x x opts)))
-    :read m/keys         :flush m/flush! :gc m/gc!
+    :remove m/dissoc     :read m/keys     :flush m/flush! :gc m/gc!
     :peer m/merge-peer!  :base m/merge-base}
    {:type :merging-ormap :open #(m/merging-ormap "s" (fn [a b] (max-key hash a b)) {:store-config %} opts)
     :write (fn ([s x] (m/assoc s x x)) ([s x opts] (m/assoc s x x opts)))
-    :read m/keys         :flush m/flush! :gc m/gc!
+    :remove m/dissoc     :read m/keys     :flush m/flush! :gc m/gc!
     :peer m/merge-peer!  :base m/merge-base}])
 
 (def ^:private cases
@@ -63,6 +64,14 @@
   #?(:clj  (reduce write s xs)
      :cljs (async (loop [s s xs (seq xs)]
                     (if xs (recur (<? (write s (first xs))) (next xs)) s)))))
+
+(defn- fill
+  "`xs` written to `s` with one flush."
+  [{:keys [write flush]} s xs]
+  (let [unflushed (assoc opts :flush? false)]
+    #?(:clj  (flush (reduce #(write %1 %2 unflushed) s xs))
+       :cljs (async (loop [s s xs (seq xs)]
+                      (if xs (recur (<? (write s (first xs) unflushed)) (next xs)) (<? (flush s))))))))
 
 (defn- swap-commit! [write x]
   #?(:clj  (fn [s] (p/commit! (write s x) "in the overlay" opts))
@@ -205,6 +214,138 @@
             (is (= #{:parent :outer :inner} (:elements disk)) label))
           (recur (next cs)))))))
 
+(deftest-async merge-down-keeps-what-the-parent-wrote-since-the-fork
+  (testing "merge-down! joins the parent branch's durable head, not only the value forked from"
+    (loop [cs (seq cases)]
+      (when cs
+        (let [[{:keys [open write remove read] :as crdt} mode] (first cs)
+              label  (str (:type crdt) " " mode)
+              ;; more than one node, read cold; -1 is removed later, -2 added, -3 and -4 are overlays'
+              many   (set (range 300))
+              cfg    (file-cfg)
+              _      (<? (fill crdt (<? (open cfg)) (conj many -1)))
+              parent (<? (open cfg))
+              ov1    (p/overlay parent {:mode mode})
+              ov2    (p/overlay parent {:mode mode})
+              _      (<? (ovl/overlay-swap! ov1 #(write % -3)))
+              _      (<? (ovl/overlay-swap! ov2 #(write % -4)))
+              later  (<? (write parent -2))
+              _      (when remove (<? (remove later -1)))
+              kept   (if remove (conj many -2) (conj many -2 -1))
+              merged (<? (p/merge-down! ov1))
+              els    (<? (read merged))
+              disk   (<? (stored crdt cfg))]
+          (is (= (conj kept -3) els) (str label ": the merged value"))
+          (is (= (conj kept -3) (:elements disk)) (str label ": the store"))
+          (let [merged (<? (p/merge-down! ov2))
+                els    (<? (read merged))
+                disk   (<? (stored crdt cfg))]
+            (is (= (conj kept -3 -4) els (:elements disk)) (str label ": a second overlay")))
+          (recur (next cs)))))))
+
+(deftest-async merge-down-of-nothing-new
+  (testing "what the parent's store and value hold is joined also when the overlay adds nothing"
+    (loop [cs (seq cases)]
+      (when cs
+        (let [[{:keys [open write read] :as crdt} mode] (first cs)
+              label  (str (:type crdt) " " mode)
+              cfg    (file-cfg)
+              parent (<? (write (<? (open cfg)) :parent))
+              ov     (p/overlay parent {:mode mode})]
+          (is (identical? parent (<? (p/merge-down! ov))) (str label ": nothing at all"))
+          (<? (write parent :later))
+          (let [els  (<? (read (<? (p/merge-down! ov))))
+                disk (<? (stored crdt cfg))]
+            (is (= #{:parent :later} els (:elements disk)) (str label ": the parent moved")))
+          (let [unflushed (<? (write parent :unflushed (assoc opts :flush? false)))
+                els       (<? (read (<? (p/merge-down! (p/overlay unflushed {:mode mode})))))
+                disk      (<? (stored crdt cfg))]
+            (is (= #{:parent :later :unflushed} els (:elements disk))
+                (str label ": the value forked from was not flushed")))
+          (recur (next cs)))))))
+
+(deftest-async merge-down-without-a-flush
+  (testing "`:flush? false` gives the whole merged value and leaves the store to a later flush"
+    (loop [cs (seq cases)]
+      (when cs
+        (let [[{:keys [open write read flush] :as crdt} mode] (first cs)
+              label  (str (:type crdt) " " mode)
+              cfg    (file-cfg)
+              parent (<? (write (<? (open cfg)) :parent))
+              ov     (p/overlay parent {:mode mode})
+              _      (<? (ovl/overlay-swap! ov #(write % :o1)))
+              _      (<? (write parent :later))
+              before (<? (stored crdt cfg))
+              merged (<? (p/merge-down! ov (assoc opts :flush? false)))
+              els    (<? (read merged))
+              after  (<? (stored crdt cfg))]
+          (is (= #{:parent :later :o1} els) label)
+          (is (= before after) (str label ": nothing written"))
+          (<? (flush merged))
+          (let [disk (<? (stored crdt cfg))]
+            (is (= #{:parent :later :o1} (:elements disk)) label))
+          (recur (next cs)))))))
+
+(deftest-async merge-down-keeps-the-parent-branch-s-commits
+  (testing "the branch tip never leaves a commit of the parent's behind"
+    (loop [cs (seq cases)]
+      (when cs
+        (let [[{:keys [open write] :as crdt} mode] (first cs)
+              label  (str (:type crdt) " " mode)
+              cfg    (file-cfg)
+              parent (<? (p/commit! (<? (write (<? (open cfg)) :parent)) "one" opts))
+              ov     (p/overlay parent {:mode mode})
+              _      (<? (ovl/overlay-swap! ov #(write % :o1)))
+              later  (<? (p/commit! (<? (write parent :later)) "two" opts))
+              merged (<? (p/merge-down! ov))
+              disk   (<? (stored crdt cfg))]
+          (is (= (:commit later) (:commit merged) (:tip disk))
+              (str label ": a commit made since the fork stays the tip"))
+          (testing "two handles that committed side by side: a merge commit of both"
+            (let [a       (<? (p/commit! (<? (write merged :a)) "a" opts))
+                  ov      (p/overlay a {:mode mode})
+                  _       (<? (ovl/overlay-swap! ov #(write % :o2)))
+                  b       (<? (p/commit! (<? (write merged :b)) "b" opts))
+                  merged  (<? (p/merge-down! ov))
+                  disk    (<? (stored crdt cfg))
+                  graph   (<? (p/commit-graph merged opts))
+                  parents (get-in graph [(:commit merged) :parent-ids])
+                  history (<? (p/history merged opts))]
+              (is (= #{(:commit a) (:commit b)} (set parents)) label)
+              (is (= (:commit merged) (:tip disk)) label)
+              (is (= #{:parent :later :o1 :a :b :o2} (:elements disk)) label)
+              (is (every? (set history) (map :commit [parent later a b])) label)
+              (<? (p/merge-down! ov))
+              (let [again (<? (stored crdt cfg))]
+                (is (= disk again) (str label ": merged again, no further commit")))))
+          (recur (next cs)))))))
+
+(deftest-async nested-merge-down-keeps-what-the-outer-overlay-wrote
+  (testing "the durable head of a parent that is an overlay's system is that overlay's own"
+    (loop [cs (seq cases)]
+      (when cs
+        (let [[{:keys [open write remove read] :as crdt} mode] (first cs)
+              label  (str (:type crdt) " " mode)
+              cfg    (file-cfg)
+              parent (<? (write (<? (open cfg)) :parent))
+              outer  (p/overlay parent {:mode mode})
+              _      (<? (ovl/overlay-swap! outer #(add-all crdt % [:outer :gone])))
+              inner  (p/overlay (ovl/overlay-system outer) {:mode mode})
+              _      (<? (ovl/overlay-swap! inner #(write % :inner)))
+              _      (<? (ovl/overlay-swap! outer #(write % :outer-later)))
+              _      (when remove (<? (ovl/overlay-swap! outer #(remove % :gone))))
+              _      (<? (write parent :parent-later))
+              kept   (cond-> #{:parent :outer :outer-later :inner} (not remove) (conj :gone))]
+          (ovl/reseat-overlay! outer (<? (p/merge-down! inner)))
+          (let [els  (<? (read (<? (ovl/overlay-value outer))))
+                disk (<? (stored crdt cfg))]
+            (is (= kept els) (str label ": the outer overlay"))
+            (is (= #{:parent :parent-later} (:elements disk)) (str label ": the store")))
+          (<? (p/merge-down! outer))
+          (let [disk (<? (stored crdt cfg))]
+            (is (= (conj kept :parent-later) (:elements disk)) (str label ": the store, merged")))
+          (recur (next cs)))))))
+
 (deftest-async a-system-seated-from-outside-is-isolated-too
   (testing "reseat-overlay!, or a mutator that answers with the parent's own system"
     (loop [cs (seq cases)]
@@ -311,11 +452,11 @@
                         :else       missing))))))
 
 (defn- on-a-branch-all [crdt branch xs]
-  #?(:clj  (fn [s] (-> (add-all crdt (-> s (p/branch! branch :main opts) (p/checkout branch opts)) xs)
+  #?(:clj  (fn [s] (-> (fill crdt (-> s (p/branch! branch :main opts) (p/checkout branch opts)) xs)
                        (p/checkout :main opts)))
      :cljs (fn [s] (async (let [_ (<? (p/branch! s branch :main opts))
                                 s (<? (p/checkout s branch opts))
-                                s (<? (add-all crdt s xs))]
+                                s (<? (fill crdt s xs))]
                             (<? (p/checkout s :main opts)))))))
 
 (deftest-async gc-spares-what-a-live-overlay-holds
@@ -326,12 +467,14 @@
         (let [[{:keys [open gc] :as crdt} mode] (first cs)
               label   (str (:type crdt) " " mode)
               cfg     (file-cfg)
-              parent  (<? (add-all crdt (<? (open cfg)) (range 300)))
+              parent  (<? (fill crdt (<? (open cfg)) (range 300)))
               ov      (p/overlay parent {:mode mode})
-              _       (<? (ovl/overlay-swap! ov #(add-all crdt % (range 300 600))))
+              _       (<? (ovl/overlay-swap! ov #(fill crdt % (range 300 600))))
               _       (<? (ovl/overlay-swap! ov (on-a-branch-all crdt :side (range 600 900))))
               snap    (<? (p/snapshot-id (ovl/overlay-system ov)))
-              advance (<? (add-all crdt parent (range 1000 1300)))
+              advance (<? (fill crdt parent (range 1000 1150)))
+              ;; a second flush supersedes nodes of the first: something to sweep
+              advance (<? (fill crdt advance (range 1150 1300)))
               swept   (<gc (gc advance {:remove-before (now)}))]
           (is (pos? (count swept)) (str label ": the sweep did delete superseded nodes"))
           (let [missing (<? (missing-nodes (ovl/overlay-system ov) :side))]
@@ -354,7 +497,7 @@
               cfg    (file-cfg)
               parent (<? (write (<? (open cfg)) -1))
               ov     (p/overlay parent {:mode :frozen})
-              _      (<? (ovl/overlay-swap! ov #(add-all crdt % (range 300))))
+              _      (<? (ovl/overlay-swap! ov #(fill crdt % (range 300))))
               snap   (<? (p/snapshot-id (ovl/overlay-system ov)))
               kept   (<gc (gc parent {:remove-before (now)}))
               _      (p/discard! ov)
@@ -427,7 +570,7 @@
        (doseq [[{:keys [open write flush] :as crdt} mode] cases]
          (let [label     (str (:type crdt) " " mode)
                cfg       (file-cfg)
-               parent    (add-all crdt (open cfg) (range 200))
+               parent    (fill crdt (open cfg) (range 200))
                ov        (p/overlay parent {:mode mode})
                store-set d/store-set!
                between   (atom #(ovl/overlay-swap! ov (fn [s] (write s 2000))))

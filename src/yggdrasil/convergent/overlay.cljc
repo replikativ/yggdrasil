@@ -169,8 +169,9 @@
                             (recur)))))
                     ov)))))
 
-  ;; push the overlay's isolated state back into the parent (convergent join).
-  ;; Returns the merged parent (value-semantic).
+  ;; push the overlay's isolated state back into the parent: a convergent join of the
+  ;; overlay, the parent value it was taken from, and what the parent's branch durably
+  ;; holds by now (`durable/merge-overlay!`). Returns the merged parent (value-semantic).
   (merge-down!
     ([ov] (p/merge-down! ov c/default-opts))
     ([ov opts]
@@ -180,7 +181,7 @@
      (let [opts   (merge c/default-opts opts)
            parent (:parent ov)]
        (async+sync (:sync? opts)
-                   (async (await (c/-join parent @(:local-writes ov) opts)))))))
+                   (async (await (d/merge-overlay! parent @(:local-writes ov) opts)))))))
 
   ;; abandon the overlay — no head refers to its nodes, so GC reclaims them.
   (discard!

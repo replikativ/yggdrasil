@@ -296,14 +296,7 @@
    Returns a NEW g with `dirty?` cleared (callers must ADOPT it). (async+sync)"
   ([g] (flush! g c/default-opts))
   ([g opts]
-   (async+sync (:sync? opts)
-               (async
-                (if (:dirty? g)
-                  (let [{:keys [root-node]} (await (d/flush-set-fused! (:root g) (:storage g) opts))]
-                    (await (d/save-head! (:kv-store g) (:branch g)
-                                         {:root root-node :commit (:commit g)} (:config g) opts))
-                    (assoc g :dirty? false))
-                  g)))))
+   (d/single-root-flush! g opts)))
 
 ;; ============================================================
 ;; Cross-store sync + GC — cross-platform

@@ -58,7 +58,9 @@ This document is the catalog. For CDVCS specifically see
   store with branch heads of its own, in memory: `flush!`, `commit!`, `branch!`, `checkout`
   and `merge!` inside it work on those, so until `merge-down!` nothing done in or through an
   overlay changes what reopening the parent's store gives, in any mode. An overlay ends with
-  the process; only `merge-down!` makes its elements durable. `merge!` of the branch both
+  the process; only `merge-down!` makes its elements durable. It joins the overlay, the
+  parent value it was taken from, and what the parent's branch durably holds by then:
+  use its result, which has the parent's later writes too. `merge!` of the branch both
   are on takes in the parent's current durable state.
 
 ## The catalog

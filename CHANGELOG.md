@@ -21,6 +21,12 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Fixed
 
+- `merge-down!` of a durable CRDT's overlay no longer drops what the parent wrote
+  after the overlay was taken. It joined into the parent value forked from and
+  overwrote the branch head with that, elements, removals and commits alike. It
+  now also joins what the parent's branch durably holds by then, so overlays of
+  one parent can be merged one after another. The branch keeps its later tip; if
+  the value forked from has commits the branch lacks, a merge commit names both.
 - Geschichte `merge-down!` of an overlay on another logical ref than the parent
   has checked out no longer resets the parent's current ref to it. A
   fast-forward moves only that ref; one that diverged is refused with

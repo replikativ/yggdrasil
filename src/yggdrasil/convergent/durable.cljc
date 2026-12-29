@@ -28,6 +28,7 @@
   (:require [yggdrasil.kbridge :as kb]
             [konserve.utils :as ku]
             [yggdrasil.storage :as store]
+            [yggdrasil.convergent :as c]
             [yggdrasil.convergent.dag :as dag]
             [yggdrasil.types :as t]
             [konserve.gc :as kgc]
@@ -1234,6 +1235,100 @@
                        (recur (next bs) ca' cr'))
                      (let [merged (assoc this :adds ca :removals cr :dirty true)]
                        (if (:flush? opts true) (await (two-half-flush! merged opts)) merged))))))))
+
+;; ---- merging an overlay down: a join over what the branch durably holds by then ----
+
+(defn single-root-flush!
+  "Persist a single-root CRDT's current branch into its head cell (root fused, children
+   written); clear `:dirty?`. A no-op when not dirty. (async+sync)"
+  [{:keys [root branch storage kv-store dirty? commit config] :as this} opts]
+  (async+sync (:sync? opts)
+              (async
+               (if dirty?
+                 (let [{:keys [root-node]} (await (flush-set-fused! root storage opts))]
+                   (await (save-head! kv-store branch {:root root-node :commit commit} config opts))
+                   (assoc this :dirty? false))
+                 this))))
+
+(defn- halves [sys] (if (contains? sys :root) [:root] [:adds :removals]))
+(defn- dirty-key [sys] (if (contains? sys :root) :dirty? :dirty))
+
+(defn- set-size
+  "Element count of `s`; on cljs `count` cannot await the nodes of a restored set. (async+sync)"
+  [s opts]
+  (async+sync (:sync? opts)
+              (async #?(:clj (count s) :cljs (await (btset/$count s opts))))))
+
+(defn- size
+  "Elements in all of `sys`'s sets. They only grow: of two values one of which holds all of
+   the other, equal sizes mean equal values. (async+sync)"
+  [sys opts]
+  (async+sync (:sync? opts)
+              (async
+               (loop [ks (seq (halves sys)) n 0]
+                 (if ks
+                   (recur (next ks) (+ n (await (set-size (get sys (first ks)) opts))))
+                   n)))))
+
+(defn- at-head
+  "`sys` with the content of head value `head`. (sync — a lazy restore)"
+  [{:keys [comparator storage] :as sys} head opts]
+  (reduce (fn [acc k] (assoc acc k (restore-fused comparator (get head k) storage opts)))
+          sys (halves sys)))
+
+(defn- join-tips
+  "The tip of a branch that takes in both commits `a` and `b`: the later one when it descends
+   from the other, else a merge commit of `sys`'s value over both. (async+sync)"
+  [{:keys [kv-store storage config] :as sys} a b opts]
+  (async+sync (:sync? opts)
+              (async
+               (cond
+                 (or (nil? b) (= a b)) a
+                 (nil? a)              b
+                 (await (commit-ancestor? kv-store storage config a b opts)) b
+                 (await (commit-ancestor? kv-store storage config b a opts)) a
+                 :else
+                 (let [addrs  (loop [ks (seq (halves sys)) acc {}]
+                                (if ks
+                                  (recur (next ks)
+                                         (assoc acc (first ks)
+                                                (str (await (materialize-root! (get sys (first ks)) storage opts)))))
+                                  acc))
+                       commit (make-commit (if (contains? sys :root) (:root addrs) addrs) #{a b})]
+                   (await (append-commit! kv-store commit opts))
+                   (:id commit))))))
+
+(defn merge-overlay!
+  "Join `other`, an overlay's system, into `parent`, the value the overlay was taken from,
+   AND into what `parent`'s branch durably holds by now: the head cell is overwritten, not
+   merged, so a join over the value alone would drop what was written since the fork. For a
+   parent that is itself an overlay's system the head is that overlay's own. The branch's
+   commits are kept the same way (see `join-tips`).
+
+   Returns `parent` UNCHANGED if there was nothing to take in, and writes the head only if
+   it lacks something. Like every write to a head, one from another handle that lands
+   between the read here and the flush is lost. (async+sync)"
+  [{:keys [kv-store branch config commit] :as parent} other opts]
+  (async+sync (:sync? opts)
+              (async
+               (if-not kv-store
+                 (await (c/-join parent other opts))
+                 (let [value-only (assoc opts :flush? false)
+                       head    (await (load-head kv-store (or branch :main) config opts))
+                       stored  (at-head parent head opts)
+                       joined  (await (c/-join parent stored value-only))
+                       joined  (await (c/-join joined other value-only))
+                       tip     (await (join-tips joined commit (:commit head) opts))
+                       behind? (or (not= tip (:commit head))
+                                   (not= (await (size stored opts)) (await (size joined opts))))
+                       dirty   (dirty-key parent)]
+                   (if (and (identical? joined parent) (= tip commit) (not behind?) (not (dirty parent)))
+                     parent
+                     (let [merged (assoc joined :commit tip dirty behind?)]
+                       (cond
+                         (not (:flush? opts true)) merged
+                         (contains? merged :root)  (await (single-root-flush! merged opts))
+                         :else                     (await (two-half-flush! merged opts))))))))))
 
 ;; ---- two-half branch ops (parallel to the G-Set; store-backed) ----
 
