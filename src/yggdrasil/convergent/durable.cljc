@@ -39,7 +39,7 @@
             [org.replikativ.persistent-sorted-set :as pss]
             [org.replikativ.persistent-sorted-set.fressian :as pss-fress]
             #?(:cljs [is.simm.partial-cps.sequence :as aseq])
-            #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]]))
+            #?(:cljs [org.replikativ.persistent-sorted-set.btset :as btset :refer [BTSet]]))
   #?(:cljs (:require-macros [yggdrasil.macros :refer [async+sync]]
                             [is.simm.partial-cps.async :refer [async]]))
   #?(:clj (:import [org.replikativ.persistent_sorted_set PersistentSortedSet])))
@@ -156,6 +156,15 @@
               (let [root (pss/store s storage)] (fn [resolve _reject] (resolve root))))
       :cljs (pss/store s storage opts))))
 
+(defn- root-node-of
+  "The root NODE of set `s`, loaded if `s` was restored and not read since: on cljs its
+   `.-root` is nil until then (the JVM's `.root` loads it). (async+sync)"
+  [s opts]
+  (async+sync (:sync? opts)
+              (async
+               #?(:clj  (.root ^PersistentSortedSet s)
+                  :cljs (await (btset/$root s opts))))))
+
 (defn materialize-root!
   "Ensure flushed set `s`'s root is a durable store object at its content-address key,
    and return that address — the stable snapshot / ship handle. Called at every handle-
@@ -171,7 +180,7 @@
                 ;; export path); then FORCE-write the root node, which the fused flush inlines
                 ;; and skips (`pss/store` no-ops once the address is realized). Idempotent.
                 (let [addr      (await (store-set! s storage opts))
-                      root-node #?(:clj (.root ^PersistentSortedSet s) :cljs (.-root s))]
+                      root-node (await (root-node-of s opts))]
                   (await (kb/k-assoc (:kv-store storage) addr root-node kb/immutable-meta opts))
                   addr)))))
 
@@ -191,7 +200,7 @@
                  (let [root-addr (await (store-set! s storage opts))       ; buffers dirty nodes
                        buffered  @pending
                        root-node (or (some (fn [[a n]] (when (= a root-addr) n)) buffered)
-                                     #?(:clj (.root ^PersistentSortedSet s) :cljs (.-root s)))]
+                                     (await (root-node-of s opts)))]
                    ;; drain every buffered node EXCEPT the root → children to konserve.
                    ;; A store that applies batches atomically gets them as ONE ordered
                    ;; multi-assoc (one write, and one write-hook event a sync layer can

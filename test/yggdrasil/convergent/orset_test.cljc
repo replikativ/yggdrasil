@@ -154,3 +154,18 @@
           _  (<? (o/flush! s))
           re (<? (o/orset "reg" {:store-config sc} {:sync? sync?}))]
       (is (= #{:p :r} (<? (o/elements re))) "removal persisted across reopen"))))
+
+;; REGRESSION (cljs): a flush inlines BOTH halves' roots in the head cell. The half a
+;; reopened handle had not read yet has no root node in memory there; it was saved as
+;; empty, so one add after a reopen brought every removed element back.
+(deftest-async a-write-after-reopen-keeps-the-other-half
+  (testing "an add on a freshly opened store does not forget the removals (nor the reverse)"
+    (let [sc   (file-cfg)
+          opts {:sync? sync?}
+          s    (<? (o/orset "reg" {:store-config sc} opts))
+          s    (<? (o/conj s :removed))
+          _    (<? (o/disj s :removed))
+          _    (<? (o/conj (<? (o/orset "reg" {:store-config sc} opts)) :added))
+          re   (<? (o/orset "reg" {:store-config sc} opts))
+          els  (<? (o/elements re))]
+      (is (= #{:added} els)))))

@@ -21,6 +21,9 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Fixed
 
+- ClojureScript: writing one half of an OR-Set, 2P-Set or OR-Map right after
+  opening its store saved the other half as empty (removed elements came back),
+  and `snapshot-id` right after opening stored nothing under the id it returned.
 - Datahike `common-ancestor` returns the lowest common ancestor. After a branch
   forked earlier had merged, the walk could meet that branch's older fork point
   (a parent of its merge commit) first and return it as the merge base of a
