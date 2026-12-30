@@ -135,6 +135,12 @@ jobs:
               -n yggdrasil.adapters.datahike-publication-test \
               -n yggdrasil.version-contract-test
 
+      - run:
+          name: Check dedicated GSet publication on the optional Konserve profile
+          command: >-
+            clojure -M:test:world-versions:oracle:managed-gset
+            -d integration/managed-gset -n yggdrasil.convergent.managed-gset-test
+
   test-cljs:
     docker:
       - image: cimg/clojure:1.12.1-openjdk-21.0-node

@@ -135,7 +135,7 @@
 (defn root-names [{:keys [store] :as config}]
   (disj (set (keys (roots-for config (directory store)))) :canonical))
 
-(defn- capture! [original value]
+(defn capture! [original value]
   (when-not (and (= (type original) (type value))
                  (identical? (:storage original) (:storage value))
                  (identical? (:kv-store original) (:kv-store value))

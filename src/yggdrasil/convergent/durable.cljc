@@ -811,7 +811,7 @@
      {:roots (into (set roots) (await (commit-reachable-roots kv-store nil commits nil nil opts)))
       :keys (into (into (set (keys records)) handles) (await (commit-reachable-keys kv-store commits opts)))})))
 
-(defn- follow-addresses
+(defn ^:no-doc follow-addresses
   "Addresses to visit next from a k-get'd store object `obj`: structural PSS children
    (`:addresses`) PLUS the content-address keys of any `HashRef`s in its elements (`:keys`
    of a node) or its whole value (a broken-out payload — no structural children). Always
