@@ -8,7 +8,8 @@
             [datahike.versioning :as dv]
             [yggdrasil.protocols :as p])
   (:import [java.nio.charset StandardCharsets]
-           [java.util Base64]))
+           [java.util Base64]
+           [java.util.concurrent.locks ReentrantLock]))
 
 (def supported? (boolean (ns-resolve 'datahike.api 'fast-forward!)))
 
@@ -70,23 +71,39 @@
              (not (identical? error t)) (.addSuppressed ^Throwable error t))))
     (if error (throw error) value)))
 
-;; Serialize competing reservations of the same name across open handles.
-;; Native writes and unrelated reservations run outside this critical section.
-(def ^:private reservation-locks (vec (repeatedly 128 #(Object.))))
+(defonce ^:private registry-locks (atom {}))
 
-(defn- reserve! [conn scope root version]
+(defn- change-branches!
+  "All branch names in a physical store share one Datahike registry. Give
+   each synchronous create or drop a turn, even across canonical branches
+   and independently opened handles. Count waiters before acquiring the
+   lock so the last user can safely forget it, including on interruption."
+  [store-id f]
+  (let [locks (swap! registry-locks update store-id
+                     (fn [[lock n]] [(or lock (ReentrantLock. true)) (inc (or n 0))]))
+        ^ReentrantLock lock (first (get locks store-id))]
+    (try
+      (.lockInterruptibly lock)
+      (try (f) (finally (.unlock lock)))
+      (finally
+        (swap! registry-locks
+               (fn [m]
+                 (let [n (second (get m store-id))]
+                   (if (= 1 n) (dissoc m store-id)
+                       (assoc m store-id [lock (dec n)])))))))))
+
+(defn- reserve! [{:keys [conn scope store-id]} root version]
   (let [branch (keyword scope (p/check-root! root))]
     (try (database conn version)
          (catch Exception e
            (if (contains? (dv/branches conn) branch)
              (throw (ex-info "Private root already exists" {:type ::p/root-exists :root root} e))
              (throw e))))
-    (locking (reservation-locks (mod (hash branch) (count reservation-locks)))
-      (try (dv/branch! conn version branch)
-           (catch Exception e
-             (if (caused-by? e #(= :branch-already-exists (:type %)))
-               (throw (ex-info "Private root already exists" {:type ::p/root-exists :root root} e))
-               (throw e)))))
+    (try (change-branches! store-id #(dv/branch! conn version branch))
+         (catch Exception e
+           (if (caused-by? e #(= :branch-already-exists (:type %)))
+             (throw (ex-info "Private root already exists" {:type ::p/root-exists :root root} e))
+             (throw e))))
     branch))
 
 (defn- invoke-writer [f conn]
@@ -114,12 +131,12 @@
              (throw (p/gone version e))
              (throw e))))))
 
-(defn retain! [{:keys [conn scope]} root version]
-  (reserve! conn scope root version)
+(defn retain! [config root version]
+  (reserve! config root version)
   nil)
 
-(defn write-at! [{:keys [conn scope forward!]} root base f]
-  (let [branch (reserve! conn scope root base)
+(defn write-at! [{:keys [conn forward!] :as config} root base f]
+  (let [branch (reserve! config root base)
         own (d/connect (assoc (:config @conn) :branch branch))]
     (with-end
       (fn []
@@ -135,10 +152,12 @@
           [version value]))
       #(close-writer! own))))
 
-(defn release! [{:keys [conn scope]} roots]
-  (let [branches (into #{} (map #(keyword scope (p/check-root! %))) roots)
-        live (dv/branches conn)]
-    (run! #(dv/delete-branch! conn %) (filter live branches))))
+(defn release! [{:keys [conn scope store-id]} roots]
+  (let [branches (into #{} (map #(keyword scope (p/check-root! %))) roots)]
+    (doseq [branch branches]
+      (change-branches! store-id
+                        #(when (contains? (dv/branches conn) branch)
+                           (dv/delete-branch! conn branch))))))
 
 (defn root-names [{:keys [conn scope]}]
   (into #{} (keep #(when (= scope (namespace %)) (name %))) (dv/branches conn)))
@@ -175,6 +194,7 @@
 (defn configure [{:keys [conn]} opts]
   (let [db @conn
         {:keys [store branch writer commit-graph?]} (:config db)
+        store-id (ds/canonical-store-id (:store db) store)
         forward! (ns-resolve 'datahike.api 'fast-forward!)]
     (when (seq opts)
       (throw (p/unsupported :options "Unknown Datahike version options" {:keys (keys opts)})))
@@ -186,7 +206,7 @@
       (throw (p/unsupported :writer-barrier "Datahike requires fast-forward! for writer completion" {})))
     (when-not (and (keyword? branch) (not (str/starts-with? (or (namespace branch) "") prefix)))
       (throw (p/unsupported :branch "Expected a canonical Datahike branch" {:branch branch})))
-    {:key [:datahike (ds/canonical-store-id (:store db) store) branch]
+    {:key [:datahike store-id branch] :store-id store-id
      :conn conn :scope (root-scope branch) :forward! forward!
      :compare-and-forward!
      (when-let [guard (ns-resolve 'datahike.api 'compare-and-fast-forward!)]

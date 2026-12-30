@@ -14,15 +14,22 @@ The table below this one keeps the baseline observations and remaining tests.
 | Adapter | Scope tested | Conditions |
 |---|---|---|
 | Git | JVM. Full commit IDs, object reads with `{:dir :commit}`, detached worktree for each write, independent refs for holds | Complete local repository. Disable automatic and external pruning, GC and maintenance. Reserve the private ref namespace and worktree directory exclusively. Use the same directory on reopen. |
-| Datahike | JVM. Physical commit UUIDs, immutable DB read and private connection for writes | Tested with 0.8.2080. In-process writer and GC, commit graph enabled, no history cutoff. Older releases without the writer barrier refuse admission. |
+| Datahike | JVM. Physical commit UUIDs, immutable DB read and private connection for writes | Tested with 0.8.2080 and 0.8.2083. In-process writer and GC, commit graph enabled, no history cutoff. Older releases without the writer barrier refuse admission. |
 | Geschichte | JVM. Whole Datahike database including staged and dirty files, same identity and handles as Datahike | Tested with Geschichte 0.1.107. Same restrictions as Datahike. |
 | GSet, TwoPSet, ORSet, ORMap | JVM. Immutable DAG commits, reader values and private writer atoms. Tested on memory and local file stores with shared and standalone collection. | `{:exclusive? true}` and committed canonical head. See [storage and behavior restrictions](WORLD_VERSIONS.md#local-durable-checkpoint-contract). Canonical history is retained permanently. |
 | ConflictFreeSystem | JVM and CLJS. Persistent values with synchronous callbacks. Shared JVM laws exercise an LWW register | Explicit `{:ephemeral true}`. Each opening creates an independent fixed base and process-local history. Use immutable payloads and pure joins. No restart recovery. |
 
-The `:guarded-writer` alias for [Datahike #1345](https://github.com/replikativ/datahike/pull/1345) adds conditional publication to configured
+Datahike stores all branch names in a single registry. The JVM checkpoint
+adapter serializes private branch creation and deletion per physical store,
+including across Datahike and Geschichte handles on different branches.
+Private transactions, callbacks, reads and work on other stores remain
+concurrent. Direct branch operations outside these adapters do not
+participate and can still exhaust Datahike's registry retries.
+
+The `:guarded-writer` alias selects released Datahike 0.8.2083 for conditional publication to configured
 Datahike and physical Geschichte systems with revision fencing. Released
 0.8.2080 supports private completion only. Run the publication oracle
-with `clojure -M:test:world-versions:guarded-writer:oracle -d test -d formal/test -n yggdrasil.checkpoint-oracle-test -n yggdrasil.adapters.datahike-publication-test`.
+with `clojure -M:test:world-versions:guarded-writer:oracle -d test -d formal/test -n yggdrasil.checkpoint-oracle-test -n yggdrasil.adapters.datahike-versions-test -n yggdrasil.adapters.datahike-publication-test`.
 
 Run the payload laws and adapter tests from the repository root.
 
