@@ -232,7 +232,7 @@
           (let [cold (d/connect (assoc (:config @conn) :branch :other))
                 other (p/with-checkpoints (gs/create cold))
                 entered (promise) interrupted (promise) resume (promise)
-                waiting (promise) dropping (promise)]
+                waiting (promise) dropping (promise) pinning (promise)]
             (try
               (is (not (identical? (:store @conn) (:store @cold))))
               (p/retain! other "old" base)
@@ -264,15 +264,20 @@
                       (is (true? (deref interrupted 5000 false)))
                       (let [dropper (future
                                       (deliver dropping (Thread/currentThread))
-                                      (p/release! other ["old"]))]
+                                      (p/release! other ["old"]))
+                            host (future
+                                   (deliver pinning (Thread/currentThread))
+                                   (cp/with-branch-registry! cold #(contains? (dv/branches cold) :other)))]
                         (is (queued? lock (deref dropping 5000 nil)))
+                        (is (queued? lock (deref pinning 5000 nil)))
                         (is (= :other-store
                                (deref (future (#'cp/change-branches! (random-uuid) (constantly :other-store)))
                                       5000 ::timeout)))
                         (is (= #{"old"} (p/root-names other)))
                         (deliver resume true)
                         (is (= ::native (deref issuer 5000 ::timeout)))
-                        (is (nil? (deref dropper 5000 ::timeout)))))
+                        (is (nil? (deref dropper 5000 ::timeout)))
+                        (is (true? (deref host 5000 ::timeout)))))
                     (finally (deliver resume true)))))
               (is (nil? (get @locks sid)))
               (is (empty? (p/root-names other)))

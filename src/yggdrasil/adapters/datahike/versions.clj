@@ -92,6 +92,17 @@
                    (if (= 1 n) (dissoc m store-id)
                        (assoc m store-id [lock (dec n)])))))))))
 
+(defn with-branch-registry!
+  "Run a host's synchronous native pin creation or removal under the same
+   JVM lock as checkpoint branch changes on this physical Datahike store.
+   Pass an open connection and a zero-argument function. The lock may be
+   interrupted while waiting. Hold it only for registry operations on this
+   store, including any existence or collision check. Never wait for host
+   locks, open a connection, call user code or return asynchronous work here."
+  [conn f]
+  (let [db @conn]
+    (change-branches! (ds/canonical-store-id (:store db) (get-in db [:config :store])) f)))
+
 (defn- reserve! [{:keys [conn scope store-id]} root version]
   (let [branch (keyword scope (p/check-root! root))]
     (try (database conn version)

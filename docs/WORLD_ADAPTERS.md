@@ -23,8 +23,12 @@ Datahike stores all branch names in a single registry. The JVM checkpoint
 adapter serializes private branch creation and deletion per physical store,
 including across Datahike and Geschichte handles on different branches.
 Private transactions, callbacks, reads and work on other stores remain
-concurrent. Direct branch operations outside these adapters do not
-participate and can still exhaust Datahike's registry retries.
+concurrent. Hosts creating native pins can share this lock with
+`yggdrasil.adapters.datahike.versions/with-branch-registry!`. Pass the
+open connection and a synchronous function that only checks and changes
+branches in that store. Acquire any host grant first. Direct calls that
+skip this lock and writers in other JVMs can still exhaust Datahike's
+registry retries. The lock does not coordinate collection.
 
 The `:guarded-writer` alias selects released Datahike 0.8.2083 for conditional publication to configured
 Datahike and physical Geschichte systems with revision fencing. Released
