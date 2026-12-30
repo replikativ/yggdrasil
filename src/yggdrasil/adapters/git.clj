@@ -169,9 +169,10 @@
   p/SystemIdentity
   (system-id [_] (or system-name (str "git:" repo-path)))
   (system-type [_] :git)
-  (capabilities [_]
+  (capabilities [this]
     (assoc (t/->Capabilities true true true true true true true true true)
            :checkpoints true :retainable true :isolated-writes true
+           :conditional-publication (cp/publication-supported? this)
            :snapshot-overlay true))
 
   p/Checkpointable
@@ -187,6 +188,10 @@
 
   p/IsolatedWrites
   (write-at! [this root base f] (cp/write-at! (p/checkpoint-config this) root base f))
+
+  p/ConditionalPublication
+  (publish! [this expected prepared] (cp/publish! (p/checkpoint-config this) expected prepared))
+  (includes-checkpoint? [this head id] (cp/includes-checkpoint? (p/checkpoint-config this) head id))
 
   p/Snapshotable
   (snapshot-id [_]

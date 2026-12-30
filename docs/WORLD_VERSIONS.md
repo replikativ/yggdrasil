@@ -217,6 +217,12 @@ alone does not establish any level.
   alone is insufficient. Success returns the prepared ID. A definite
   comparison failure reports `::p/stale-head`. Do not infer failure to
   publish from transport errors, cancellation or an unknown outcome.
+* [Git publication](WORLD_ADAPTERS.md#opt-in-on-a-dedicated-bare-repository)
+  requires explicit `{:publication :exclusive-bare}`. The host owns the
+  repository exclusively through recovery and enforces a monotone direct
+  branch with no checkouts. The adapter validates protected descendants
+  and uses the exact expected object ID under Git's native ref lock.
+  Ordinary Git workspaces stay private-only.
 * The host persists approval, identities, protected versions and order before
   publication. After a lost reply, remain uncertain until the attempt cannot
   still take effect. With monotone history, reachability establishes inclusion,

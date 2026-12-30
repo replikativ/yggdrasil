@@ -3,6 +3,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [yggdrasil.adapters.datahike :as dh]
+            [yggdrasil.adapters.git-versions-test :as git]
             [yggdrasil.coordinated-gc-test :as gc]
             [yggdrasil.convergent.checkpoints-test :as crdt]
             [yggdrasil.handover :as model]
@@ -59,6 +60,24 @@
     (is (= (if (and (= current 7) complete held present) 9 current)
            (install/install-held 7 current 9 complete held present)))))
 
+(defn- check-publication [system ids current-id check-payload]
+  (is (p/supports-conditional-publication? system))
+  ;; A -> B, stale A -> C, fresh B -> C, stale no-op B -> C.
+  (doseq [[expected result] [[0 1] [0 2] [1 2] [1 2]]]
+    (let [current (.indexOf ids (current-id))
+          present (contains? (p/root-names system) (if (= result 1) "b" "c"))
+          installed (install/install-held expected current result true present true)
+          answer (try (p/publish! system (ids expected) (ids result))
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
+      (is (= (if (install/installable expected current true present)
+               (ids result) ::p/stale-head)
+             answer))
+      (is (= (ids installed) (current-id)))
+      (check-payload installed))))
+
+(deftest exact-git-publication
+  (git/exercise-publication check-publication))
+
 (deftest exact-publication
   (when (Boolean/getBoolean "yggdrasil.test.guarded-writer")
     (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
@@ -70,19 +89,9 @@
               [b] (p/write-at! system "b" a #(do (d/transact % [{:n 1}]) nil))
               [c] (p/write-at! system "c" b #(do (d/transact % [{:n 2}]) nil))
               ids [a b c]]
-          (is (p/supports-conditional-publication? system))
-          ;; A -> B, stale A -> C, fresh B -> C, stale no-op B -> C.
-          (doseq [[expected result] [[0 1] [0 2] [1 2] [1 2]]]
-            (let [current (.indexOf ids (d/commit-id @conn))
-                  present (contains? (p/root-names system) (if (= result 1) "b" "c"))
-                  installed (install/install-held expected current result true present true)
-                  answer (try (p/publish! system (ids expected) (ids result))
-                              (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
-              (is (= (if (install/installable expected current true present)
-                       (ids result) ::p/stale-head)
-                     answer))
-              (is (= (ids installed) (d/commit-id @conn)))
-              (is (= (set (range 1 (inc installed)))
-                     (set (d/q '[:find [?n ...] :where [_ :n ?n]] @conn))))))
+          (check-publication system ids #(d/commit-id @conn)
+                             (fn [installed]
+                               (is (= (set (range 1 (inc installed)))
+                                      (set (d/q '[:find [?n ...] :where [_ :n ?n]] @conn))))))
           (p/release! system ["b" "c"]))
         (finally (d/release conn true) (d/delete-database cfg))))))

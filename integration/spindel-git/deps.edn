@@ -1,0 +1,5 @@
+{:paths ["src"]
+ :deps {org.replikativ/yggdrasil {:local/root "../.."}
+        org.replikativ/spindel {:mvn/version "0.3.244"}}
+ :aliases {:probe {:jvm-opts ["-Xmx600m" "-XX:ActiveProcessorCount=2"]
+                   :main-opts ["-m" "recovery"]}}}

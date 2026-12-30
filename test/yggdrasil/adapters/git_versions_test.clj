@@ -268,20 +268,23 @@
         (is (= #{"left" "right"} (p/root-names s)))
         (p/release! s ["left" "right"])))))
 
+(defn- incomplete-commit! [dir a]
+  ;; A real commit object with a missing parent. No assumptions about
+  ;; loose storage, packing or the object ID width.
+  (let [file (io/file dir "incomplete")
+        identity "Fixture <fixture@example.invalid> 1700000000 +0000"
+        missing (apply str (repeat (count a) "f"))]
+    (spit file (str "tree " (git dir "rev-parse" (str a "^{tree}"))
+                    "\nparent " missing "\nauthor " identity
+                    "\ncommitter " identity "\n\nincomplete\n"))
+    (git dir "hash-object" "-t" "commit" "-w" (str file))))
+
 (deftest bare-incomplete-history-is-not-divergence
   (with-bare
     (fn [dir s a]
-      ;; A real commit object with a missing parent. No assumptions about
-      ;; loose storage, packing or the object ID width.
-      (let [file (io/file dir "incomplete")
-            identity "Fixture <fixture@example.invalid> 1700000000 +0000"
-            missing (apply str (repeat (count a) "f"))]
-        (spit file (str "tree " (git dir "rev-parse" (str a "^{tree}"))
-                        "\nparent " missing "\nauthor " identity
-                        "\ncommitter " identity "\n\nincomplete\n"))
-        (let [tip (git dir "hash-object" "-t" "commit" "-w" (str file))]
-          (is (= ::gv/failed (outcome #(includes? dir tip a))))
-          (is (= a (p/checkpoint-id s))))))))
+      (let [tip (incomplete-commit! dir a)]
+        (is (= ::gv/failed (outcome #(includes? dir tip a))))
+        (is (= a (p/checkpoint-id s)))))))
 
 (deftest a-bare-repository-does-not-prevent-branch-reuse-or-checkout
   (with-bare
@@ -323,3 +326,204 @@
         (is (not (includes? dir a b)))
         (update-ref! dir b a)
         (is (= a (p/checkpoint-id s)))))))
+
+(defn- exclusive [system]
+  (p/with-checkpoints system {:publication :exclusive-bare}))
+
+(defn- failure [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))
+
+(deftest publishing-is-scoped-to-an-exclusive-bare-repository
+  (with-git
+    (fn [system _ _ _]
+      (is (= :bare (:why (failure #(exclusive system)))))))
+  (with-bare
+    (fn [dir private a]
+      (is (= ::p/unsupported (outcome #(p/publish! private a a))))
+      (is (= ::p/unsupported (outcome #(p/includes-checkpoint? private a a))))
+      (is (= ::p/unsupported (outcome #(p/with-checkpoints private {:publication true}))))
+      (let [s (exclusive private)
+            [b _] (p/write-at! s "edit" a #(revision! % "edit"))
+            checkout (str dir "-checkout")]
+        (is (p/supports-conditional-publication? s))
+        (is (false? (p/supports-conditional-publication? (p/with-checkpoints s))))
+        (is (false? (p/supports-conditional-publication? (assoc s :current-branch "alias"))))
+        (is (= (p/checkpoint-key private) (p/checkpoint-key s)))
+        (git dir "worktree" "add" "-q" checkout "main")
+        (is (= :checkout (:why (failure #(exclusive private)))))
+        (is (= :checkout (:why (failure #(p/publish! s a b)))))
+        (is (= a (p/checkpoint-id s)))
+        (git dir "worktree" "remove" checkout)
+        (git dir "update-ref" "refs/heads/other" a)
+        (git dir "symbolic-ref" "refs/heads/main" "refs/heads/other")
+        (is (= :symbolic (:why (failure #(exclusive private)))))
+        (is (= :symbolic (:why (failure #(p/publish! s a b)))))
+        (is (= a (git dir "rev-parse" "refs/heads/other")))
+        (git dir "symbolic-ref" "--delete" "refs/heads/main")
+        (is (= :missing-head (:why (failure #(exclusive private)))))
+        (is (= :missing-head (:why (failure #(p/publish! s a b)))))
+        (is (nil? (p/checkpoint-id private)))))))
+
+(deftest publish-protected-git-descendants
+  (with-bare
+    (fn [dir private a]
+      (let [s (exclusive private)
+            [b _] (p/write-at! s "one" a #(revision! % "one"))
+            [c _] (p/write-at! s "two" b #(revision! % "two"))
+            [other _] (p/write-at! s "other" a #(revision! % "two"))]
+        (is (= ::p/version-gone (outcome #(p/publish! s a "HEAD"))))
+        (is (= ::p/version-gone (outcome #(p/publish! s "main" b))))
+        (is (= a (p/publish! s a a)))
+        (is (= b (p/publish! s a b) (p/checkpoint-id s)))
+        (is (= {:type ::p/stale-head :expected a :actual b :prepared c}
+               (failure #(p/publish! s a c))))
+        (is (= :history (:why (failure #(p/publish! s b other)))))
+        (is (= b (p/checkpoint-id s)))
+        (p/release! s ["two"])
+        (is (= :unprotected (:why (failure #(p/publish! s b c)))))
+        (p/retain! s "review" c)
+        (is (= c (p/publish! s b c)))
+        (let [reopened (exclusive (open-bare dir))]
+          (is (= c (p/checkpoint-id reopened)))
+          (is (p/includes-checkpoint? reopened c b))
+          (is (p/includes-checkpoint? reopened c c))
+          (is (false? (p/includes-checkpoint? reopened c other)))
+          (is (= ::p/version-gone (outcome #(p/includes-checkpoint? reopened c "main"))))
+          (p/release! reopened ["one" "other" "review"])
+          (is (= "two" (git dir "show" "main:a"))))))))
+
+(deftest publish-competing-protected-results
+  (with-bare
+    (fn [_ private a]
+      (let [s (exclusive private)
+            [l _] (p/write-at! s "left" a #(revision! % "left"))
+            [r _] (p/write-at! s "right" a #(revision! % "right"))
+            barrier (java.util.concurrent.CyclicBarrier. 2)
+            attempt (fn [tip]
+                      (future
+                        (.await barrier 10 java.util.concurrent.TimeUnit/SECONDS)
+                        (outcome #(p/publish! s a tip))))
+            results (mapv deref [(attempt l) (attempt r)])]
+        (is (= {nil 1 ::p/stale-head 1} (frequencies results)))
+        (is (= (if (nil? (first results)) l r) (p/checkpoint-id s)))
+        (is (= #{"left" "right"} (p/root-names s)))))))
+
+(deftest publication-does-not-hide-an-uncertain-result
+  (with-bare
+    (fn [dir private a]
+      (let [s (exclusive private)
+            [b _] (p/write-at! s "edit" a #(revision! % "edit"))
+            run #'gv/run
+            real-run @run]
+        (doseq [moved? [false true]]
+          (with-redefs-fn {run (fn [path args & opts]
+                                 (if (= "update-ref" (first args))
+                                   (do (when moved? (real-run path args (first opts)))
+                                       {:exit 127 :err "no reply"})
+                                   (real-run path args (first opts))))}
+            #(is (= ::gv/failed (outcome (fn [] (p/publish! s a b))))))
+          (let [reopened (exclusive (open-bare dir))]
+            (is (= moved? (p/includes-checkpoint? reopened (p/checkpoint-id reopened) b)))
+            (is (= #{"edit"} (p/root-names reopened)))))))))
+
+(deftest a-missing-parent-fails-even-when-the-head-matches
+  (with-bare
+    (fn [dir private a]
+      (let [s (exclusive private)
+            broken (incomplete-commit! dir a)
+            merge-id (git dir "commit-tree" (git dir "mktree") "-p" a "-p" broken "-m" "merge")]
+        (p/retain! s "merge" merge-id)
+        (is (= ::gv/failed (outcome #(p/publish! s a merge-id))))
+        (is (= a (p/checkpoint-id s)))
+        (update-ref! dir a merge-id)
+        (is (= ::gv/failed (outcome #(p/includes-checkpoint? s merge-id merge-id))))
+        (is (= ::gv/failed (outcome #(exclusive private))))))))
+
+(deftest recheck-history-and-object-storage-before-publication
+  (with-bare
+    (fn [dir private a]
+      (let [s (exclusive private)
+            [b _] (p/write-at! s "edit" a #(revision! % "edit"))]
+        (git dir "update-ref" (str "refs/replace/" a) b)
+        (is (= :history (:why (failure #(exclusive private)))))
+        (is (= :history (:why (failure #(p/publish! s a b)))))
+        (git dir "update-ref" "-d" (str "refs/replace/" a) b)
+        (git dir "config" "--local" "remote.fixture.promisor" "true")
+        (is (= :partial-clone (:why (failure #(p/publish! s a b)))))
+        (git dir "config" "--local" "--unset" "remote.fixture.promisor")
+        (spit (io/file dir "shallow") (str a "\n"))
+        (is (= :shallow (:why (failure #(p/publish! s a b)))))
+        (is (= a (p/checkpoint-id s)))))))
+
+(deftest an-intervening-ancestor-invalidates-even-a-fast-forward
+  (with-bare
+    (fn [dir private a]
+      (let [s (exclusive private)
+            [b _] (p/write-at! s "one" a #(revision! % "one"))
+            [c _] (p/write-at! s "two" b #(revision! % "two"))
+            run #'gv/run
+            real-run @run]
+        ;; Step exactly between validation and update-ref's atomic decision.
+        (with-redefs-fn {run (fn [path args & opts]
+                               (when (= "update-ref" (first args))
+                                 (is (zero? (:exit (real-run dir ["update-ref" "refs/heads/main" b a] nil)))))
+                               (real-run path args (first opts)))}
+          #(is (= ::p/stale-head (outcome (fn [] (p/publish! s a c))))))
+        (is (= b (p/checkpoint-id s)))))))
+
+(defn exercise-publication [check]
+  (with-bare
+    (fn [dir private a]
+      (let [s (exclusive private)
+            [b _] (p/write-at! s "b" a #(revision! % "1"))
+            [c _] (p/write-at! s "c" b #(revision! % "2"))]
+        (try
+          (check s [a b c] #(git dir "rev-parse" "refs/heads/main")
+                 #(is (= (str %) (git dir "show" "refs/heads/main:a"))))
+          (finally (p/release! s ["b" "c"])))))))
+
+(deftest complete-history-requires-all-trees-and-blobs
+  (doseq [entry ["040000 tree" "100644 blob"]]
+    (with-bare
+      (fn [dir private a]
+        ;; Pack the base with bitmaps and index both real commits in Git's
+        ;; commit graph. The prepared tree refers to an absent child.
+        (git dir "config" "--local" "pack.useBitmaps" "true")
+        (git dir "config" "--local" "core.commitGraph" "true")
+        (git dir "repack" "-adb")
+        (let [s (exclusive private)
+              missing (apply str (repeat (count a) "f"))
+              input (str entry " " missing "\tentry\n")
+              tree (#'gv/run dir ["mktree" "--missing"] {:in input})
+              b (git dir "commit-tree" (:out tree) "-p" a "-m" "incomplete")]
+          (is (zero? (:exit tree)))
+          (p/retain! s "review" b)
+          (git dir "commit-graph" "write" "--reachable")
+          (is (= ::gv/failed (outcome #(p/publish! s a b))) entry)
+          (is (= a (p/checkpoint-id s)))
+          (is (= ::gv/failed (outcome #(p/includes-checkpoint? s b b))) entry)
+          (update-ref! dir a b)
+          (is (= ::gv/failed (outcome #(exclusive private))) entry))))))
+
+(deftest a-private-hold-has-one-canonical-scope
+  (with-bare
+    (fn [dir private a]
+      (git dir "update-ref" "refs/heads/other" a)
+      (let [s (exclusive private)
+            other (p/with-checkpoints (g/create dir {:initial-branch "other"}))
+            [b _] (p/write-at! other "review" a #(revision! % "reviewed"))]
+        (is (= :unprotected (:why (failure #(p/publish! s a b)))))
+        (is (= #{"review"} (p/root-names other)))
+        (is (empty? (p/root-names s)))
+        (p/retain! s "review" b)
+        (doseq [changed [(assoc s :current-branch "other")
+                         (assoc s :worktrees-dir (str dir "-other"))
+                         (assoc s :repo-path (str dir "-different"))]]
+          (is (false? (p/supports-conditional-publication? changed)))
+          (is (= :scope (:why (failure #(p/publish! changed a b)))))
+          (is (= :scope (:why (failure #(p/includes-checkpoint? changed a b))))))
+        (is (= a (p/checkpoint-id s)))
+        (is (= b (p/publish! s a b)))
+        (is (= a (p/checkpoint-id other)))
+        (p/release! s ["review"])
+        (is (= #{"review"} (p/root-names other)))))))
