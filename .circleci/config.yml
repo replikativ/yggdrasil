@@ -93,6 +93,7 @@ jobs:
           command: >-
             clojure -M:test
             -n yggdrasil.adapters.git-test
+            -n yggdrasil.version-contract-test
             -n yggdrasil.adapters.geschichte-test
             -n yggdrasil.historical-overlay-test
             -n yggdrasil.adapters.historical-branch-test
