@@ -45,6 +45,15 @@ clojure -M:test:world-versions:oracle -d test -d formal/test \
   -n yggdrasil.convergent.checkpoints-test -n yggdrasil.convergent.versions-test -n yggdrasil.convergent.overlay-isolation-test
 ```
 
+The [JVM fixture catalog](../test-support/src/yggdrasil/test_support/checkpoints.clj)
+is a test-only project. Consumers pin the same Git revision with
+`:deps/root "test-support"` and supply Yggdrasil and the optional backend
+dependencies themselves. Pass `:legacy`, `:private` or `:guarded` to
+`yggdrasil.test-support.checkpoints/exercise`. Its callback gets a fresh
+native system, checkpoint options, native read and edit functions, and the
+expected capability. Close all holders before the callback returns.
+The profile specifies expected results independently of the loaded writer.
+
 The alias selects a matched dependency set and requires all eight fixtures.
 With `:test` alone the older Datahike pin exercises refusal. Only the
 guarded writer supports canonical publication. Restart recovery of approvals

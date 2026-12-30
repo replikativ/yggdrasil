@@ -16,7 +16,7 @@
         org.clojure/core.async {:mvn/version "1.6.681"}}
 
  :aliases
- {:test {:extra-paths ["test"]
+ {:test {:extra-paths ["test" "test-support/src"]
          :extra-deps {io.github.cognitect-labs/test-runner
                       {:git/tag "v0.5.1"
                        :git/sha "dfb30dd"}
@@ -37,7 +37,7 @@
   ;; Use after :test, or alone for an interactive REPL.
   :world-versions
   {:jvm-opts ["-Dyggdrasil.test.world-versions=true"]
-   :extra-paths ["test"]
+   :extra-paths ["test" "test-support/src"]
    :override-deps {org.replikativ/datahike {:mvn/version "0.8.2080"}
                    org.replikativ/geschichte {:mvn/version "0.1.107"}
                    org.replikativ/konserve {:mvn/version "0.9.424"}
