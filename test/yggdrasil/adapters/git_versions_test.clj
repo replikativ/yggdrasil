@@ -18,12 +18,19 @@
 (defn- read-a [store version]
   (v/view store version (fn [{:keys [dir commit]}] (git dir "show" (str commit ":a")))))
 
+(defn- configure-fixture! [dir]
+  (git dir "config" "--local" "user.name" "Fixture")
+  (git dir "config" "--local" "user.email" "fixture@example.invalid")
+  (git dir "config" "--local" "commit.gpgsign" "false")
+  (git dir "config" "--local" "core.hooksPath" "unused-hooks"))
+
 (defn- with-git [f]
   (let [tmp (.toFile (Files/createTempDirectory "git-versions" (make-array FileAttribute 0)))
         dir (str tmp "/repo")]
     (try
       (let [system (g/init! dir)
             store (v/for-system system)]
+        (configure-fixture! dir)
         (is (nil? (v/head store)))
         (revision! dir "base")
         (f system store dir (v/head store)))
@@ -159,3 +166,160 @@
             (is (= "base" (slurp (io/file dir "a"))))
             (finally (p/release! s ["native"]))))
         (is (empty? (p/root-names s)))))))
+
+(deftest ordinary-checkout-keeps-its-index-and-local-edits
+  (with-git
+    (fn [system _ dir base]
+      (let [s (p/with-checkpoints system)
+            tracked (io/file dir "a")
+            local (io/file dir "local")]
+        (spit tracked "staged")
+        (git dir "add" "a")
+        (spit tracked "unstaged")
+        (spit local "untracked")
+        (is (false? (p/supports-conditional-publication? s)))
+        (let [[tip _] (p/write-at! s "edit" base
+                                   (fn [path]
+                                     (is (= "base" (slurp (io/file path "a"))))
+                                     (is (not (.exists (io/file path "local"))))
+                                     (revision! path "private")))]
+          (is (= "private" (git dir "show" (str tip ":a")))))
+        (p/release! s ["edit"])
+        (is (= base (p/checkpoint-id s) (git dir "rev-parse" "HEAD")))
+        (is (= "staged" (git dir "show" ":a")))
+        (is (= "unstaged" (slurp tracked)))
+        (is (= "untracked" (slurp local)))
+        (is (empty? (p/root-names s)))))))
+
+;; These probes exercise native Git directly on disposable repositories. A raw
+;; ref update has no ancestry, checkout, branch-incarnation or ownership guard.
+;; No probe implements ConditionalPublication.
+(defn- open-bare [dir]
+  (p/with-checkpoints (g/create dir {:worktrees-dir (str dir "-trees")})))
+
+(defn- with-bare [f]
+  (let [tmp (.toFile (Files/createTempDirectory "git-bare" (make-array FileAttribute 0)))
+        dir (.getCanonicalPath (io/file tmp "repo.git"))]
+    (try
+      (git tmp "init" "--bare" "--initial-branch=main" dir)
+      (configure-fixture! dir)
+      ;; The checkpoint helper redirects stdin from an empty file.
+      (let [base (git dir "commit-tree" (git dir "mktree") "-m" "base")
+            _ (git dir "update-ref" "refs/heads/main" base)
+            s (open-bare dir)]
+        (is (= base (p/checkpoint-id s)))
+        (is (false? (p/supports-conditional-publication? s)))
+        (f dir s base))
+      (finally (run! io/delete-file (reverse (file-seq tmp)))))))
+
+(defn- update-ref! [dir before after]
+  (git dir "update-ref" "--no-deref" "refs/heads/main" after before))
+
+(defn- includes? [dir head id]
+  (try
+    (git dir "merge-base" "--is-ancestor" id head)
+    true
+    (catch clojure.lang.ExceptionInfo e
+      (if (= 1 (:exit (ex-data e))) false (throw e)))))
+
+(deftest bare-exact-comparison-and-reopen
+  (with-bare
+    (fn [dir s a]
+      (let [[b _] (p/write-at! s "first" a #(revision! % "first"))
+            [c _] (p/write-at! s "second" b #(revision! % "second"))
+            [other _] (p/write-at! s "other" a #(revision! % "second"))]
+        (is (= a (p/checkpoint-id s)))
+        (is (= (git dir "rev-parse" (str c "^{tree}"))
+               (git dir "rev-parse" (str other "^{tree}"))))
+        (is (not (includes? dir other c)))
+        (is (includes? dir c b))
+        (update-ref! dir a b)
+        ;; C is a descendant of B. Approving A -> C still does not authorize B -> C.
+        (is (= ::gv/failed (outcome #(update-ref! dir a c))))
+        (is (= b (p/checkpoint-id s)))
+        (is (= b (p/checkpoint-id (open-bare dir))))
+        ;; Lose the success reply. Reopen on disk, with all inputs still held.
+        (update-ref! dir b c)
+        (let [again (open-bare dir)
+              head (p/checkpoint-id again)]
+          (is (= (p/checkpoint-key s) (p/checkpoint-key again)))
+          (is (= #{"first" "second" "other"} (p/root-names again)))
+          (is (= c head))
+          (is (includes? dir head b))
+          (is (includes? dir head c))
+          (is (not (includes? dir head other)))
+          (p/release! again ["first" "second" "other"])
+          (is (= "second" (git dir "show" "main:a")))
+          (is (empty? (p/root-names again))))))))
+
+(deftest bare-competing-expected-head-updates
+  (with-bare
+    (fn [dir s base]
+      (let [[l _] (p/write-at! s "left" base #(revision! % "left"))
+            [r _] (p/write-at! s "right" base #(revision! % "right"))
+            barrier (java.util.concurrent.CyclicBarrier. 2)
+            attempt (fn [tip]
+                      (future
+                        (.await barrier 10 java.util.concurrent.TimeUnit/SECONDS)
+                        [tip (outcome #(update-ref! dir base tip))]))
+            results (mapv deref [(attempt l) (attempt r)])]
+        (is (= {nil 1 ::gv/failed 1} (frequencies (map second results))))
+        (is (= (p/checkpoint-id s) (some (fn [[id error]] (when-not error id)) results)))
+        (is (= #{"left" "right"} (p/root-names s)))
+        (p/release! s ["left" "right"])))))
+
+(deftest bare-incomplete-history-is-not-divergence
+  (with-bare
+    (fn [dir s a]
+      ;; A real commit object with a missing parent. No assumptions about
+      ;; loose storage, packing or the object ID width.
+      (let [file (io/file dir "incomplete")
+            identity "Fixture <fixture@example.invalid> 1700000000 +0000"
+            missing (apply str (repeat (count a) "f"))]
+        (spit file (str "tree " (git dir "rev-parse" (str a "^{tree}"))
+                        "\nparent " missing "\nauthor " identity
+                        "\ncommitter " identity "\n\nincomplete\n"))
+        (let [tip (git dir "hash-object" "-t" "commit" "-w" (str file))]
+          (is (= ::gv/failed (outcome #(includes? dir tip a))))
+          (is (= a (p/checkpoint-id s))))))))
+
+(deftest a-bare-repository-does-not-prevent-branch-reuse-or-checkout
+  (with-bare
+    (fn [dir s a]
+      (let [[b _] (p/write-at! s "first" a #(revision! % "first"))
+            [c _] (p/write-at! s "second" b #(revision! % "second"))
+            ref "refs/heads/main"
+            checkout (str dir "-checkout")]
+        ;; An outside writer can delete and recreate the name at the same ID.
+        (git dir "update-ref" "-d" ref a)
+        (is (nil? (p/checkpoint-id s)))
+        (is (= ::gv/failed (outcome #(update-ref! dir a b))))
+        (git dir "update-ref" ref a)
+        (update-ref! dir a b)
+        (is (= b (p/checkpoint-id s)))
+        ;; Even a fast-forward leaves a linked checkout's index and files behind.
+        (git dir "worktree" "add" "-q" checkout "main")
+        (is (includes? dir c b))
+        (update-ref! dir b c)
+        (is (= c (git checkout "rev-parse" "HEAD")))
+        (is (= "second" (git checkout "show" "HEAD:a")))
+        (is (= "first" (git checkout "show" ":a") (slurp (io/file checkout "a"))))
+        (is (not (str/blank? (git checkout "status" "--porcelain"))))))))
+
+(deftest no-deref-does-not-guard-branch-kind-or-ancestry
+  (with-bare
+    (fn [dir s a]
+      (let [[b _] (p/write-at! s "edit" a #(revision! % "edit"))
+            ref "refs/heads/main"]
+        ;; A symbolic substitution is detectable at observation, but a
+        ;; substitution after checking can be overwritten by --no-deref.
+        (git dir "update-ref" "refs/heads/other" a)
+        (git dir "symbolic-ref" ref "refs/heads/other")
+        (is (= ::p/unsupported (outcome #(p/checkpoint-id s))))
+        (update-ref! dir a b)
+        (is (= b (p/checkpoint-id s)))
+        (is (= a (git dir "rev-parse" "refs/heads/other")))
+        ;; Raw updates can even rewind the branch.
+        (is (not (includes? dir a b)))
+        (update-ref! dir b a)
+        (is (= a (p/checkpoint-id s)))))))
