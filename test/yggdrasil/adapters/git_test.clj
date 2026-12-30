@@ -54,6 +54,10 @@
                         f (str wt "/entries/" key)]
                     (spit f value)
                     sys))
+   :read-view-entry (fn [{:keys [repo-path commit]} key]
+                      (let [path (str "entries/" key)]
+                        (when (seq (git-cmd repo-path "ls-tree" "--name-only" commit "--" path))
+                          (git-cmd repo-path "show" (str commit ":" path)))))
    :read-entry (fn [sys key]
                  (let [wt (wt-path sys)
                        f (java.io.File. (str wt "/entries/" key))]
@@ -355,3 +359,16 @@
         (when (and @owned (contains? (p/branches sys) @owned))
           (p/delete-branch! sys @owned))
         ((:close! fix) sys)))))
+
+(deftest historical-view-resolves-once
+  (let [{:keys [create-system mutate commit close!]} (make-fixture)
+        sys (create-system)]
+    (try
+      (commit (mutate sys) "base")
+      (let [a (p/snapshot-id sys)
+            view (p/as-of sys "HEAD")]
+        (commit (mutate sys) "advance")
+        (is (not= a (p/snapshot-id sys)))
+        (is (= a (:commit view)))
+        (is (thrown? clojure.lang.ExceptionInfo (p/as-of sys "missing"))))
+      (finally (close! sys)))))

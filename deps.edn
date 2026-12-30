@@ -33,6 +33,29 @@
          :main-opts ["-m" "cognitect.test-runner"]
          :exec-fn cognitect.test-runner.api/test}
 
+  ;; Test the optional writer barrier with its matching dependency stack.
+  ;; Use after :test, or alone for an interactive REPL.
+  :world-versions
+  {:jvm-opts ["-Dyggdrasil.test.world-versions=true"]
+   :extra-paths ["test"]
+   :override-deps {org.replikativ/datahike {:mvn/version "0.8.2080"}
+                   org.replikativ/geschichte {:mvn/version "0.1.107"}
+                   org.replikativ/konserve {:mvn/version "0.9.424"}
+                   org.replikativ/persistent-sorted-set {:mvn/version "0.5.156"}
+                   org.replikativ/hasch {:mvn/version "0.4.105"}
+                   org.replikativ/partial-cps {:mvn/version "0.1.82"}}
+   :extra-deps {org.replikativ/datahike {:mvn/version "0.8.2080"}
+                org.replikativ/geschichte {:mvn/version "0.1.107"}}}
+
+  :guarded-writer
+  {:jvm-opts ["-Dyggdrasil.test.guarded-writer=true"]
+   :override-deps {org.replikativ/datahike {:git/url "https://github.com/replikativ/datahike.git"
+                                             :git/sha "2035d00e0e9b18c10077511394074ac09caf22df"}}}
+
+  :oracle {:extra-paths ["formal/test"]
+           :extra-deps {org.replikativ/yggdrasil-formal {:local/root "formal"}}
+           :jvm-opts ["-Xss16m"]}
+
   :dev {:extra-paths ["dev"]
         :extra-deps {nrepl/nrepl {:mvn/version "1.1.0"}}}
 

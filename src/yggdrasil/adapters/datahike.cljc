@@ -11,6 +11,7 @@
   datahike is available as a dependency."
   (:refer-clojure :exclude [await])
   (:require [yggdrasil.protocols :as p]
+            #?(:clj [yggdrasil.adapters.datahike.versions :as cp])
             [yggdrasil.types :as t]
             [yggdrasil.hooks :as hooks]
             [yggdrasil.adapters.datahike-cleanup :as cleanup]
@@ -880,9 +881,32 @@
     (or system-name
         (str "datahike:" (get-in @conn [:config :store :id]))))
   (system-type [_] :datahike)
-  (capabilities [_]
+  (capabilities [this]
     (assoc (t/->Capabilities true true true true true false true false false)
+           #?@(:clj [:checkpoints cp/supported? :retainable cp/supported? :isolated-writes cp/supported?
+                     :conditional-publication (cp/publication-supported? this)])
            :snapshot-overlay true))
+
+  #?@(:clj
+      [p/Checkpointable
+       (-checkpoint-config [this opts] (cp/configure this opts))
+       (checkpoint-key [this] (:key (p/checkpoint-config this)))
+       (checkpoint-id [this] (cp/checkpoint-id (p/checkpoint-config this)))
+       (with-checkpoint [this id f] (cp/with-checkpoint (p/checkpoint-config this) id f))
+
+       p/Retainable
+       (retain! [this root id] (cp/retain! (p/checkpoint-config this) root id))
+       (release! [this roots] (cp/release! (p/checkpoint-config this) roots))
+       (root-names [this] (cp/root-names (p/checkpoint-config this)))
+
+       p/IsolatedWrites
+       (write-at! [this root base f] (cp/write-at! (p/checkpoint-config this) root base f))
+
+       p/ConditionalPublication
+       (publish! [this expected prepared]
+                 (cp/publish! (p/checkpoint-config this) expected prepared))
+       (includes-checkpoint? [this head id]
+                             (cp/includes-checkpoint? (p/checkpoint-config this) head id))])
 
   p/Snapshotable
   (snapshot-id [_]
@@ -920,7 +944,12 @@
   (branch! [this name] (p/branch! this name (branch-of conn) nil))
   (branch! [this name from] (p/branch! this name from nil))
   (branch! [this name from opts]
-    (let [s? (sync?* opts)]
+    ;; snapshot-id exposes strings. Native commit keys are UUIDs, branch keys keywords.
+    (let [from (if (string? from)
+                 (or (parse-uuid from)
+                     (throw (ex-info "Invalid Datahike snapshot" {:type ::p/snapshot-unavailable :snapshot from})))
+                 from)
+          s? (sync?* opts)]
       (async+sync s?
                   (async
                    (await (ca/sync-or-cps (dv/branch! conn from name {:sync? s?}) {:sync? s?}))
@@ -1003,6 +1032,9 @@
   (commit-info [this snap-id] (p/commit-info this snap-id nil))
   (commit-info [this snap-id _opts]
     (p/snapshot-meta this snap-id))
+
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
 
   p/GarbageCollectable
   (gc-roots [_]

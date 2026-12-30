@@ -580,6 +580,9 @@
             (swap! logical-branches-atom disj (keyword current-branch))
             this)))))
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [_]
     ;; Current snapshot IDs per branch are GC roots

@@ -26,7 +26,7 @@ Each has its own API, naming conventions, and semantics. Yggdrasil provides:
 2. **JSON wire format** - cross-language communication
 3. **Reference implementations** - Clojure primary, Python/JS/others
 4. **Adapters** - thin wrappers for existing systems (Git, ZFS, Docker)
-5. **Overlay abstraction** - live forks with observation modes (for Spindel integration)
+5. **Overlay abstraction** - live workspaces with observation modes
 
 ---
 
@@ -81,6 +81,18 @@ Operations:
   as-of          : System × SnapshotID → ReadView
   snapshot-meta  : System × SnapshotID → Metadata
 ```
+
+### Exact checkpoints and ownership (0.5)
+
+A checkpoint identifies one exact state within a physical scope. It can
+include a dirty workspace or lineage omitted by the logical snapshot.
+`Checkpointable`, `Retainable`, `IsolatedWrites` and `ConditionalPublication`
+refine the existing protocols independently. Configuration binds the native
+system once and may record the storage schema. World snapshots copy only
+IDs. The provider handles explicit capture, scoped access, retention,
+isolated attempts and guarded canonical publication. The
+[checkpoint contract](docs/WORLD_VERSIONS.md) defines the lifetimes,
+failure cases and admission criteria for each adapter.
 
 ### Layer 2: Branchable (named references)
 
@@ -303,7 +315,15 @@ Each system gets a thin adapter that:
 
 ---
 
-## Overlay Semantics (for Spindel)
+## Forkable worlds
+
+The 0.5 [checkpoint contract](docs/WORLD_VERSIONS.md) extends the
+protocol stack for Spindel and Foerster. A fork shares immutable version
+identifiers. An isolated write produces a new version. Adoption compares the
+reviewed base before installing that version in the target. The
+[adapter audit](docs/WORLD_ADAPTERS.md) lists prerequisites by backend.
+
+## Overlay semantics
 
 The overlay model maps to PSI/RPSI:
 
@@ -356,11 +376,9 @@ These systems cannot share a single storage transaction. Yggdrasil provides **ov
 4. On failure   → Discard remaining overlays
 ```
 
-Properties:
-- **Isolation**: overlays don't affect running systems until merge-down
-- **Atomicity per-system**: each merge-down is a single CoW commit
-- **Recovery**: discard is free (abandon the overlay, no writes occurred)
-- **Idempotent replay**: since commits are CoW, re-pointing a branch reverses a commit
+Isolation, atomicity and disposal depend on the adapter. A private workspace
+can have durable resources even before publication. Discard must await cleanup.
+An uncertain merge requires reconciliation before retry.
 
 ### What Yggdrasil Provides
 
@@ -379,14 +397,12 @@ Properties:
 - **Global serializability** — PSI explicitly trades this for availability
 - **Distributed locking** — contradicts CoW philosophy
 
-Spindel uses its signal graph (causal DAG of reactive computations) to determine which systems depend on which, and drives `commit-seq!` accordingly.
+### Recovery model
 
-### Recovery Model
-
-While the snapshots used for recovery are retained:
-- If system A commits but system B fails: read A's committed state, retry B
-- Or: point A's branch back to its previous snapshot (= undo)
-- This is **saga with CoW checkpoints** — simpler than traditional sagas because undo = branch reset
+Record publication order and decisions durably. If A publishes and B fails,
+report the partial outcome. Reconcile unknown operations, then retry B against
+its reviewed base or prepare a new change. Resetting A could erase intervening
+writes. Recovering references also requires their versions to remain protected.
 
 ### Storage reclamation
 
@@ -432,10 +448,10 @@ Periodically: create fresh context → replay commits → compare state hash
 ### 4. Probabilistic Code Synthesis (SMC)
 
 ```
-Fork N overlays → LLM proposes actions → compute rewards → resample
-- Particles = parallel overlays
-- Resampling = fork successful, discard failed
-- Anglican's SMC directly applicable
+Fork N worlds → propose actions → compute rewards → resample
+- Each particle inherits the version map at its cut
+- Only a write needs private storage
+- Release discarded particles after their last physical operation and dependent finish
 ```
 
 ---

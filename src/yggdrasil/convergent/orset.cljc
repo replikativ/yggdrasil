@@ -36,6 +36,7 @@
             [yggdrasil.types :as t]
             [yggdrasil.convergent :as c]
             [yggdrasil.convergent.durable :as d]
+            #?(:clj [yggdrasil.convergent.checkpoints :as cp])
             [yggdrasil.convergent.overlay :as ovl]
             [yggdrasil.fn-registry :as fr]
             [yggdrasil.fressian :as yf]
@@ -68,7 +69,22 @@
   ;; durable hierarchical tier; peer-merge via -join (PConvergent) + merge-peer!.
   (capabilities [_] {:snapshotable true :branchable true :mergeable true
                      :garbage-collectable true :overlayable true
-                     :graphable true})
+                     :graphable true
+                     #?@(:clj [:checkpoints true :retainable true :isolated-writes true])})
+
+  #?@(:clj [p/Checkpointable
+            (-checkpoint-config [this opts] (cp/configure this opts))
+            (checkpoint-key [this] (:key (p/checkpoint-config this)))
+            (checkpoint-id [this] (cp/checkpoint-id (p/checkpoint-config this)))
+            (with-checkpoint [this id f] (cp/with-checkpoint (p/checkpoint-config this) id f))
+
+            p/Retainable
+            (retain! [this root id] (cp/retain! (p/checkpoint-config this) root id))
+            (release! [this roots] (cp/release! (p/checkpoint-config this) roots))
+            (root-names [this] (cp/root-names (p/checkpoint-config this)))
+
+            p/IsolatedWrites
+            (write-at! [this root base f] (cp/write-at! (p/checkpoint-config this) root base f))])
 
   p/Snapshotable
   ;; addressable snapshot = a content-addressed COMMIT {:adds :removals} over the
@@ -89,13 +105,13 @@
   (branches [this] (d/two-half-branches this c/default-opts))
   (branches [this opts] (d/two-half-branches this opts))
   (current-branch [_] branch)
-  (branch! [this name] (d/two-half-branch! this name branch c/default-opts))
-  (branch! [this name from] (d/two-half-branch! this name from c/default-opts))
-  (branch! [this name from opts] (d/two-half-branch! this name from opts))
+  (branch! [this name] (d/branch! this name c/default-opts))
+  (branch! [this name from] (d/branch! this name from c/default-opts))
+  (branch! [this name from opts] (d/branch! this name from opts))
   (delete-branch! [this name] (d/two-half-delete-branch! this name c/default-opts))
   (delete-branch! [this name opts] (d/two-half-delete-branch! this name opts))
-  (checkout [this name] (d/two-half-checkout this name c/default-opts))
-  (checkout [this name opts] (d/two-half-checkout this name opts))
+  (checkout [this name] (d/checkout this name c/default-opts))
+  (checkout [this name opts] (d/checkout this name opts))
 
   p/Mergeable
   (merge! [this source] (d/two-half-merge! this source c/default-opts))
@@ -119,6 +135,9 @@
   c/PDeltaApply
   (-apply-delta [this delta] (apply-delta this delta))
   (-apply-delta [this delta opts] (apply-delta this delta opts))
+
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
 
   p/GarbageCollectable
   (gc-roots [this]
@@ -273,13 +292,13 @@
   ([id] (orset id {} {:sync? true}))
   ([id config] (orset id config {:sync? true}))
   ([id {:keys [comparator tag-fn store-config kv-store cell-ns branches-key branch]
-        :or {comparator compare branch :main}}
+        :or {comparator compare}}
     {:keys [sync?] :or {sync? true}}]
    (let [open-opts {:sync? sync?}
          tag-fn-id (when (keyword? tag-fn) tag-fn)             ; a registered id → serializable
          tagger    (cond (keyword? tag-fn) (fr/resolve-fn tag-fn)
                          (fn? tag-fn)      tag-fn
-                         :else             (fn [_] (random-uuid)))]
+                         :else             d/default-tag)]
      (async+sync sync?
                  (async
                   (let [{:keys [kv-store storage store-config config adds removals branch commit]}
@@ -306,7 +325,7 @@
     :dirty dirty :branch branch :commit commit :config config})
  (fn [blob storage opts]
    (->ORSet (:id blob) (:kv-store storage) (:store-config blob) storage compare
-            (or (fr/resolve-fn (:tag-fn-id (:config blob))) (fn [_] (random-uuid)))
+            (or (fr/resolve-fn (:tag-fn-id (:config blob))) d/default-tag)
             (d/restore-fused compare (:adds blob) storage opts)
             (d/restore-fused compare (:removals blob) storage opts)
             (or (:dirty blob) false) (:branch blob) (:commit blob) (:config blob))))

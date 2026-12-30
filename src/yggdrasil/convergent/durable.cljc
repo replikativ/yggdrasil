@@ -26,6 +26,7 @@
    copies only the nodes the destination is missing (incremental)."
   (:refer-clojure :exclude [await])
   (:require [yggdrasil.kbridge :as kb]
+            #?(:clj [yggdrasil.convergent.fence :as fence])
             [konserve.utils :as ku]
             [yggdrasil.storage :as store]
             [yggdrasil.convergent :as c]
@@ -40,10 +41,12 @@
             [org.replikativ.persistent-sorted-set :as pss]
             [org.replikativ.persistent-sorted-set.fressian :as pss-fress]
             #?(:cljs [is.simm.partial-cps.sequence :as aseq])
+            #?(:cljs [org.replikativ.persistent-sorted-set.leaf :refer [Leaf]])
+            #?(:cljs [org.replikativ.persistent-sorted-set.branch :refer [Branch]])
             #?(:cljs [org.replikativ.persistent-sorted-set.btset :as btset :refer [BTSet]]))
   #?(:cljs (:require-macros [yggdrasil.macros :refer [async+sync]]
                             [is.simm.partial-cps.async :refer [async]]))
-  #?(:clj (:import [org.replikativ.persistent_sorted_set PersistentSortedSet]
+  #?(:clj (:import [org.replikativ.persistent_sorted_set PersistentSortedSet Leaf Branch]
                    [java.lang.ref WeakReference])))
 
 (def ^:private roots-key :crdt/roots)
@@ -76,7 +79,7 @@
 (defn- bk [config]
   (or (:branches-key config)
       (if-let [ns (:cell-ns config)] (keyword "crdt.branches" (str ns)) branches-key)))
-(defn- head-key [config branch]
+(defn head-key [config branch]
   ;; `(subs (str branch) 1)` strips the leading ':' — round-trips a namespaced branch name
   ;; (`:feature/x`) where `(name branch)` would drop the `feature/` part.
   (let [b (subs (str branch) 1)]
@@ -159,6 +162,8 @@
 ;; ============================================================
 ;; Store lifecycle
 ;; ============================================================
+
+(defn default-tag [_] (random-uuid))
 
 (defn mem-store-config
   "A fresh in-memory konserve store-config — the default backing when a CRDT is
@@ -472,14 +477,6 @@
    (async+sync (:sync? opts)
                (async (await (cell-get kv-store (head-key config branch) opts))))))
 
-(defn load-source-head
-  "The head `merge!` takes in from branch `source`. Merging the branch a system is on into
-   itself says nothing, but in an overlay the parent's store has a head under that name too:
-   there it means the parent's current durable state. (async+sync)"
-  [{:keys [kv-store branch config]} source opts]
-  (let [base (when (= source branch) (:base (::overlay kv-store)))]
-    (load-head (or base kv-store) source config opts)))
-
 (defn save-head!
   "Write a branch's HEAD cell (LWW — a head is ONE branch's current working root; unlike the
    grow-set registry it moves, so it is a plain overwrite). `head` is the whole head value
@@ -770,12 +767,13 @@
      (coll? x)           (reduce (fn [a v] (collect-refs v a)) acc x)
      :else               acc)))
 
-(defn- node->map-or-nil
-  "`node->map obj` if `obj` is a PSS Leaf/Branch OBJECT, else nil — the projection casts to
-   `ANode` and throws on anything else (a broken-out value is arbitrary EDN, never a node),
-   which is the value-vs-node discriminator we need (`node?` only rules out uuids/strings)."
+(defn pss-node?
+  "A projection is no type test. On cljs a non-node can project as an empty leaf."
   [obj]
-  (try (pss-fress/node->map obj) (catch #?(:clj Exception :cljs :default) _ nil)))
+  (or (instance? Leaf obj) (instance? Branch obj)))
+
+(defn- node->map-or-nil [obj]
+  (when (pss-node? obj) (pss-fress/node->map obj)))
 
 (defn retained-snapshots
   "Resolve every external handle before sweeping. Different CRDTs use
@@ -1052,6 +1050,48 @@
         start (ku/now)]
     (assoc opts :remove-before (if (< (inst-ms requested) (inst-ms start)) requested start))))
 
+(def directory-key :crdt/checkpoints)
+
+(defn valid-commit? [id {:keys [parents root] :as record}]
+  (let [address? #(and (string? %) (parse-uuid %))]
+    (and (map? record) (vector? parents) (every? uuid? parents)
+         (or (and (nil? root) (empty? parents))
+             (address? root)
+             (and (map? root) (address? (:adds root)) (address? (:removals root))))
+         (= {:id id :value record} (make-commit root parents)))))
+
+(defn- checkpoint-tips [directory]
+  (when-not (or (nil? directory)
+                (and (map? directory)
+                     (every? (fn [{:keys [schema roots]}]
+                               (and (vector? schema) (map? roots) (every? uuid? (vals roots))))
+                             (vals directory))))
+    (throw (ex-info "Invalid checkpoint directory" {:type ::invalid-directory})))
+  (into [] (mapcat (comp vals :roots)) (vals directory)))
+
+(defn- checkpoint-mark
+  "Read ONE root directory for the entire physical store. The parent walk
+   includes tombstones and ignores the normal per-branch history cutoff."
+  [kv-store opts]
+  (async
+   (let [directory (await (kb/k-get kv-store directory-key opts))]
+     (loop [stack (checkpoint-tips directory) seen #{} roots #{}]
+       (if-let [id (peek stack)]
+         (if (contains? seen id)
+           (recur (pop stack) seen roots)
+           (let [record (await (read-commit kv-store id opts))]
+             (when-not (valid-commit? id record)
+               (throw (ex-info "Missing checkpoint history" {:type ::invalid-history :id id})))
+             (recur (into (pop stack) (:parents record)) (conj seen id)
+                    (into roots (commit-root-addresses (:root record))))))
+         {:keys (conj seen directory-key) :roots roots})))))
+
+(defn- physical-sweep [#?(:clj store :cljs _) #?(:clj opts :cljs _) computation]
+  #?(:clj (if (or (::mark-only? opts) (:dry-run? opts) (nil? (:locks store)))
+            computation
+            (fence/sweep store computation))
+     :cljs computation))
+
 (defn gc!
   "Reclaim unreferenced PSS nodes by mark-and-sweep, mirroring datahike's
    `gc-storage!`:
@@ -1078,9 +1118,10 @@
      (throw (ex-info "GC runs on the parent: an overlay does not hold the store's heads"
                      {:type ::gc-in-overlay})))
    (let [opts (t/async-gc-opts "durable/gc!" opts)]
-     (async+sync (:sync? opts)
-                 (async
-                  (let [before (:remove-before (sweep-window opts))
+     (physical-sweep kv-store opts
+                     (async
+                      (let [before (:remove-before (sweep-window opts))
+                            held (when-not (::mark-only? opts) (await (checkpoint-mark kv-store opts)))
                       ;; A SHARED-store composite sweeps ONCE over the UNION of every
                       ;; sub's roots (a per-sub gc! would delete siblings, unreachable
                       ;; from one sub's roots) and passes `:spare-keys` = all the extra
@@ -1088,17 +1129,17 @@
                       ;; id] + the composite manifest). Standalone CRDTs leave it nil.
                       ;; `config` carries the cell-keys to spare; `opts` carries the gc
                       ;; operation params (cutoff / retain / spare) + `:sync?`.
-                        reachable (loop [rs (seq (concat roots (:retain-roots opts)))
-                                         acc (into #{(rk config) (fk config)}
-                                                   (concat (:spare-keys opts) (:retain-keys opts)))]
-                                    (if rs
-                                      (recur (next rs)
-                                             (into acc (await (reachable-of kv-store (first rs) opts))))
-                                      acc))]
-                    (cond
-                      (::mark-only? opts) reachable
-                      (:dry-run? opts) #{}
-                      :else (await (ca/chan->cps (kgc/sweep! kv-store reachable before))))))))))
+                            reachable (loop [rs (seq (concat roots (:retain-roots opts) (:roots held)))
+                                             acc (into #{(rk config) (fk config)}
+                                                       (concat (:spare-keys opts) (:retain-keys opts) (:keys held)))]
+                                        (if rs
+                                          (recur (next rs)
+                                                 (into acc (await (reachable-of kv-store (first rs) opts))))
+                                          acc))]
+                        (cond
+                          (::mark-only? opts) reachable
+                          (:dry-run? opts) #{}
+                          :else (await (ca/chan->cps (kgc/sweep! kv-store reachable before))))))))))
 
 ;; ============================================================
 ;; Two-half CRDT shared logic (OR-Set / 2P-Set / OR-Map)
@@ -1330,34 +1371,139 @@
                          (contains? merged :root)  (await (single-root-flush! merged opts))
                          :else                     (await (two-half-flush! merged opts))))))))))
 
-;; ---- two-half branch ops (parallel to the G-Set; store-backed) ----
+;; ---- branch sources shared by single-root and two-half systems ----
+
+(defn- invalid-source [source why]
+  (ex-info "Invalid CRDT branch source" {:type ::invalid-source :source source :why why}))
+
+(defn- stored-root [kv-store source id opts]
+  (async+sync (:sync? opts)
+              (async
+               (let [addr (parse-uuid (str id))
+                     node (when addr (await (kb/k-get kv-store addr opts)))]
+                 (when-not (pss-node? node)
+                   (throw (invalid-source source :missing-root)))
+                 node))))
+
+(defn- checked-head
+  "The same cell supplies both the working roots and their commit tip. A
+   present nil root denotes the empty set. A missing field never does."
+  [kv-store config branch fields opts]
+  (async+sync (:sync? opts)
+              (async
+               (let [h (await (load-head kv-store branch config opts))
+                     tip (:commit h)
+                     commit (when (uuid? tip) (await (read-commit kv-store tip opts)))]
+                 (when-not (and (map? h) (every? #(contains? h %) fields)
+                                (map? commit) (contains? commit :root) (vector? (:parents commit)))
+                   (throw (invalid-source branch :incomplete-head)))
+                 (loop [ks (seq fields) head h]
+                   (if ks
+                     (let [k (first ks) v (get h k)]
+                       (cond
+                         (or (nil? v) (and (::overlay kv-store) (instance? #?(:clj PersistentSortedSet :cljs BTSet) v)) (pss-node? v))
+                         (recur (next ks) head)
+                         (or (uuid? v) (string? v))
+                         (recur (next ks) (assoc head k (await (stored-root kv-store branch v opts))))
+                         :else (throw (invalid-source branch :invalid-root))))
+                     head))))))
+
+(defn open-branch!
+  "Seed the initial empty head before making it visible in the registry.
+   Losing a registered head is an error, even if it was the only branch."
+  [kv-store config branch fields opts]
+  (async+sync (:sync? opts)
+              (async
+               (when-not (or (nil? branch) (keyword? branch))
+                 (throw (invalid-source branch :unknown-branch)))
+               (let [registry (await (load-branches kv-store config opts))
+                     cur (or branch (registry :main) (first registry) :main)]
+                 ;; Only an omitted branch may select a default on reopen.
+                 (when (and (seq registry) (not (contains? registry cur)))
+                   (throw (invalid-source cur :unknown-branch)))
+                 (when (empty? registry)
+                   (let [base (base-commit)
+                         initial (assoc (zipmap fields (repeat nil)) :commit (:id base))]
+                     (await (append-commit! kv-store base opts))
+                     (await (cell-update! kv-store (head-key config cur) #(or % initial) opts))
+                     (await (register-branch! kv-store cur config opts))))
+                 [cur (await (checked-head kv-store config cur fields opts))]))))
+
+(defn load-source-head
+  "Resolve a registered source. A merge into an overlay from the same
+   branch reads the parent's head, while a checkout reads the overlay's."
+  ([{:keys [kv-store branch] :as sys} source opts]
+   (let [base (when (= source branch) (:base (::overlay kv-store)))]
+     (load-source-head sys (or base kv-store) source opts)))
+  ([{:keys [config] :as sys} kv-store source opts]
+   (async+sync (:sync? opts)
+               (async
+                (when-not (and (keyword? source) (contains? (await (load-branches kv-store config opts)) source))
+                  (throw (invalid-source source :unknown-branch)))
+                (await (checked-head kv-store config source (halves sys) opts))))))
+
+(defn- import-snapshot
+  "Content alone supplies no parent. Start an independent working copy
+   at the canonical base, preserving all tombstones in a two-half value."
+  [{:keys [kv-store] :as sys} source opts]
+  (async+sync (:sync? opts)
+              (async
+               (let [base (:id (base-commit))
+                     id (parse-uuid (str source))]
+                 (when-not (and id (await (read-commit kv-store base opts)))
+                   (throw (invalid-source source :invalid-snapshot)))
+                 (if (contains? sys :root)
+                   {:root (await (stored-root kv-store source id opts)) :commit base}
+                   (let [snap (await (read-commit kv-store id opts))]
+                     (when-not (and (uuid? (:adds snap)) (uuid? (:removals snap)))
+                       (throw (invalid-source source :invalid-snapshot)))
+                     {:adds (await (stored-root kv-store source (:adds snap) opts))
+                      :removals (await (stored-root kv-store source (:removals snap) opts))
+                      :commit base}))))))
+
+(defn- working-head
+  "Persist dirty children before copying a working value to a branch.
+   Leave the source head and its dirty flag alone."
+  [{:keys [storage commit] :as sys} opts]
+  (async+sync (:sync? opts)
+              (async
+               (loop [ks (seq (halves sys)) h {:commit commit}]
+                 (if ks
+                   (let [k (first ks)
+                         node (:root-node (await (flush-set-fused! (get sys k) storage opts)))]
+                     (recur (next ks) (assoc h k node)))
+                   h)))))
+
+(defn branch!
+  "An implicit source is the working value, including unflushed changes.
+   An explicit keyword resolves the named head, even on a stale handle."
+  ([sys name opts] (branch! sys name (:branch sys) opts true))
+  ([sys name from opts] (branch! sys name from opts false))
+  ([{:keys [kv-store config] :as sys} name from opts working?]
+   (async+sync (:sync? opts)
+               (async
+                (when-not (keyword? name)
+                  (throw (ex-info "Expected a branch keyword" {:branch name})))
+                (let [h (if (keyword? from)
+                          (await (load-source-head sys kv-store from opts))
+                          (await (import-snapshot sys from opts)))
+                      head (if working? (await (working-head sys opts)) h)]
+                  (await (save-head! kv-store name head config opts))
+                  (await (register-branch! kv-store name config opts))
+                  sys)))))
+
+(defn checkout
+  [{:keys [branch kv-store] :as sys} name opts]
+  (async+sync (:sync? opts)
+              (async
+               (let [h (await (load-source-head sys kv-store name opts))
+                     flush (if (contains? sys :root) single-root-flush! two-half-flush!)
+                     flushed (await (flush sys opts))]
+                 (if (and (= name branch) (get sys (dirty-key sys)))
+                   flushed
+                   (assoc (at-head flushed h opts) :branch name :commit (:commit h)))))))
 
 (defn two-half-branches [{:keys [kv-store config]} opts] (load-branches kv-store config opts))
-
-(defn two-half-branch!
-  "Create branch `name` from `from` (a branch keyword) by copying its halves into a new head
-   cell, INHERITING `from`'s tip commit (no commit authored — datahike parity). Stays on the
-   current branch. (async+sync)"
-  [{:keys [adds removals branch commit kv-store config] :as this} name from opts]
-  (async+sync (:sync? opts)
-              (async
-               (let [head (if (= from branch)
-                            {:adds (root-node-blob adds) :removals (root-node-blob removals) :commit commit}
-                            (let [h (await (load-head kv-store from config opts))]
-                              {:adds (:adds h) :removals (:removals h) :commit (:commit h)}))]
-                 (await (save-head! kv-store name head config opts))
-                 (await (register-branch! kv-store name config opts))
-                 this))))
-
-(defn two-half-checkout
-  [{:keys [comparator storage kv-store config] :as this} name opts]
-  (async+sync (:sync? opts)
-              (async
-               (let [flushed (await (two-half-flush! this opts))
-                     h       (await (load-head kv-store name config opts))]
-                 (assoc flushed :adds (restore-fused comparator (:adds h) storage opts)
-                        :removals (restore-fused comparator (:removals h) storage opts)
-                        :branch name :commit (:commit h) :dirty false)))))
 
 (defn two-half-delete-branch!
   [{:keys [kv-store config] :as this} name opts]
@@ -1419,7 +1565,7 @@
                                             :spare-keys (head-cell-keys config branches)}))))))))
 
 (defn two-half-open
-  "Open a two-half CRDT's store and restore both halves from `:crdt/roots`. Returns
+  "Open a two-half CRDT's store and restore both halves from one head. Returns
    `{:kv-store :storage :store-config :config :comparator :adds :removals}` — where
    `:config` is the persistent DOMAIN map (cell-keys) the record carries. `store-config`
    defaults to a fresh in-memory store. `config` (DOMAIN) may carry `:comparator`,
@@ -1429,7 +1575,7 @@
    carries only `:sync?`. (async+sync)"
   [store-config {:keys [comparator kv-store cell-ns branches-key branch
                         element-read-handlers element-write-handlers]
-                 :or {comparator compare branch :main}}
+                 :or {comparator compare}}
    opts]
   (let [store-config (or store-config (when-not kv-store (mem-store-config)))
         ;; the PERSISTENT domain the record carries: the cell-keys (constant per instance).
@@ -1445,21 +1591,9 @@
     (async+sync (:sync? opts)
                 (async
                  (let [{:keys [kv-store storage]} (await (open store-config open-config opts))
-                       registry (await (load-branches kv-store cell-config opts))
-                       cur (cond (registry branch) branch (registry :main) :main
-                                 (seq registry) (first registry) :else branch)
-                       h   (await (load-head kv-store cur cell-config opts))]
-                   ;; a fresh store has no registry — register the current branch.
-                   (when-not (seq registry)
-                     (await (register-branch! kv-store cur cell-config opts)))
-                   ;; seed the canonical base commit ONCE per store (shared common ancestor) —
-                   ;; a standalone content-addressed key; store-once if absent.
-                   (let [base (base-commit)]
-                     (when-not (await (read-commit kv-store (:id base) opts))
-                       (await (append-commit! kv-store base opts)))
-                     ;; each half is a fused root NODE (inlined) — restore-fused cache-seeds it.
-                     {:kv-store kv-store :storage storage :store-config store-config
-                      :config cell-config :comparator comparator :branch cur
-                      :commit (or (:commit h) (:id base))
-                      :adds (restore-fused comparator (:adds h) storage opts)
-                      :removals (restore-fused comparator (:removals h) storage opts)}))))))
+                       [cur h] (await (open-branch! kv-store cell-config branch [:adds :removals] opts))]
+                   {:kv-store kv-store :storage storage :store-config store-config
+                    :config cell-config :comparator comparator :branch cur
+                    :commit (:commit h)
+                    :adds (restore-fused comparator (:adds h) storage opts)
+                    :removals (restore-fused comparator (:removals h) storage opts)})))))

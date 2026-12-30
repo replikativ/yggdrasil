@@ -535,6 +535,9 @@
       (write-commits! workspace-path branch (conj commits commit))
       this))
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [_]
     (let [meta-dir (File. (str workspace-path "/metadata"))]

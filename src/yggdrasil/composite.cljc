@@ -554,6 +554,11 @@
                                  (or dopts {}))])))
           systems))
 
+  p/SweepContract
+  (sweep-input [_]
+    (doseq [sys (vals systems)] (p/require-retaining-sweep! sys))
+    :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [this]
     ;; Child IDs belong to the child. The current tuple may precede indexing.
@@ -566,6 +571,7 @@
           candidates (select-keys @index-atom (:candidate-ids opts))
           by-store (group-by (fn [[_ sys]] (colocated? kv-store sys)) systems)]
       (async
+       (p/require-retaining-sweep! this)
        (d/check-sweep-stores! (sweep-store-owners this))
        (let [retained (await (child-snapshots systems index-atom retain-ids))
              child-roots (::retained-children opts)

@@ -1,5 +1,7 @@
 # Historical isolated workspaces
 
+For Spindel forks, see the proposed [exact version contract](WORLD_VERSIONS.md) and [adapter audit](WORLD_ADAPTERS.md).
+
 `Snapshotable` identifies historical states. `Branchable` names references.
 Neither alone promises that checkout creates an independent writable workspace:
 some adapters check out a logical branch in the same mutable connection.

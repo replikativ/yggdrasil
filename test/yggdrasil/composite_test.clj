@@ -91,6 +91,9 @@
   (diff [this a b] (p/diff this a b nil))
   (diff [_ a b _] {:from a :to b})
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [_]
     #{(last @snapshots-atom)})

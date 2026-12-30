@@ -6,6 +6,7 @@
   conflict. Supports both orchestrator mode (yggdrasil drives git) and
   observer mode (external git operations detected via polling watcher)."
   (:require [yggdrasil.protocols :as p]
+            [yggdrasil.adapters.git.versions :as cp]
             [yggdrasil.types :as t]
             [yggdrasil.fressian :as yf]
             [yggdrasil.watcher :as w]
@@ -14,6 +15,8 @@
             [clojure.set :as set])
   (:import [yggdrasil.types GitDiff])
   (:import [java.util.concurrent.locks ReentrantLock]))
+
+(def checkpoint-git "Run Git inside a checkpoint read or write callback." cp/git)
 
 (defn- git
   "Run a git command in the given directory. Returns trimmed stdout on success."
@@ -168,7 +171,22 @@
   (system-type [_] :git)
   (capabilities [_]
     (assoc (t/->Capabilities true true true true true true true true true)
+           :checkpoints true :retainable true :isolated-writes true
            :snapshot-overlay true))
+
+  p/Checkpointable
+  (-checkpoint-config [this opts] (cp/configure this opts))
+  (checkpoint-key [this] (:key (p/checkpoint-config this)))
+  (checkpoint-id [this] (cp/checkpoint-id (p/checkpoint-config this)))
+  (with-checkpoint [this id f] (cp/with-checkpoint (p/checkpoint-config this) id f))
+
+  p/Retainable
+  (retain! [this root id] (cp/retain! (p/checkpoint-config this) root id))
+  (release! [this roots] (cp/release! (p/checkpoint-config this) roots))
+  (root-names [this] (cp/root-names (p/checkpoint-config this)))
+
+  p/IsolatedWrites
+  (write-at! [this root base f] (cp/write-at! (p/checkpoint-config this) root base f))
 
   p/Snapshotable
   (snapshot-id [_]
@@ -185,7 +203,10 @@
 
   (as-of [this snap-id] (p/as-of this snap-id nil))
   (as-of [_ snap-id _opts]
-    {:repo-path repo-path :commit (str snap-id)})
+    ;; A descriptor must name a fixed, existing commit even if a ref moves later.
+    {:repo-path repo-path
+     :commit (git repo-path "rev-parse" "--verify" "--end-of-options"
+                  (str snap-id "^{commit}"))})
 
   (snapshot-meta [this snap-id] (p/snapshot-meta this snap-id nil))
   (snapshot-meta [_ snap-id _opts]
@@ -405,6 +426,9 @@
                                :branch fbranch :snapshot base}
                               error))))
           (throw error)))))
+
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
 
   p/GarbageCollectable
   (gc-roots [_]

@@ -33,6 +33,35 @@ with a supported adapter, including the durable CRDTs.
 (def report (await-gc (ws/gc! w gc-opts)))
 ```
 
+## Durable CRDT checkpoints
+
+For [local JVM checkpoints](WORLD_VERSIONS.md#local-durable-checkpoint-contract),
+the owning standalone or composite sweep also reads `:crdt/checkpoints`
+once per physical store. It keeps every commit and payload reachable from
+the canonical anchor and named holds regardless of the requested cutoff.
+Independent transfers may overlap the mark. If a private writer is active,
+the physical sweep reports `:yggdrasil.convergent.fence/busy`. Retry after
+the writer completes. Retrying a refused writer requires cleanup of its
+reservation and a fresh name.
+
+Use one process and one open store handle. Serialize ordinary branch
+maintenance with collection. Never let an older collector or independent
+Konserve sweep reclaim a store with checkpoints. Such a sweep cannot see
+the directory. Restore the directory and content together from backup.
+
+## Adapter compatibility
+
+The second argument of `p/gc-sweep!` contains IDs to **retain**. Some older
+external adapters interpret it as a deletion list. Before dispatch, the GC
+coordinator, single-system helper, composite and compliance runner require
+`p/SweepContract` with `(sweep-input [_] :retain-ids)`. A composite checks
+every child before sweeping any child. Existing third-party implementations
+must audit and update the operation before adding the declaration. A direct
+protocol call bypasses the dispatcher. Use the entry points above.
+
+This declaration only disambiguates the input. Protecting all history required
+by [forkable worlds](WORLD_VERSIONS.md) is a separate obligation.
+
 ## What stays live
 
 - **Native roots.** The coordinator checks current snapshots, branch heads and

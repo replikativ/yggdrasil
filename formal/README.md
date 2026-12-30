@@ -1,0 +1,98 @@
+# Root handover during collection
+
+Run `clojure -M:check` in this directory. Loading
+[`yggdrasil.handover`](src/yggdrasil/handover.clj) checks all three theorems
+with the Ansatz kernel. The dependency is confined to the formal project.
+
+The [retention law](../docs/WORLD_VERSIONS.md) requires the destination to
+protect the version before the source releases it. A collector can still lose
+the version if it reads those roots at different times.
+
+| Event | Source | Destination | Collector |
+|---|---|---|---|
+| Read destination | held | absent | caches absent |
+| Acquire destination | held | held | |
+| Release source | absent | held | |
+| Read source | absent | held | marks neither |
+| Sweep | absent | held | deletes a protected version |
+
+`mixed-scan-loses-version` constructs that history. At least one root protects
+the version at every step, and both protect it between acquisition and release.
+
+`handover-invariant` proves by induction over arbitrary finite histories that
+a consistent observation keeps the version present. It also covers reading
+the source first in this one-way transfer. If that read finds the source
+absent, the destination already protects the version and remains held. This
+strengthening makes the induction work even when the collector pauses between
+reads or delays a sweep. `handover-completes` constructs a successful transfer
+with two sweeps, one while both roots are held and one after release.
+
+The JVM test [transfer-held-version-across-the-mark-boundary](../test/yggdrasil/coordinated_gc_test.clj)
+transfers a real durable GSet snapshot just before or just after the registry
+freezes its retained set. It checks the observed mark, reads the old payload,
+then releases the final hold and checks reclamation.
+
+## Scope
+
+Each root bit models reachability of one version. The model starts with the
+version present and marked, allows one acquire followed by one release, and
+ends before the destination drops its obligation. A sweep can remove an
+unmarked version and cannot restore it. Each transition takes effect atomically.
+
+A real collector needs a consistent root snapshot, equivalent coordination,
+or exclusion. A fixed enumeration order cannot be assumed to read the source
+first for every transfer. The proof does not establish that any adapter
+implements these steps, that a root reaches every payload block, or that
+recovery, eventual collection or concurrent multi-hop transfers are safe.
+
+## Installation of an isolated write
+
+The same command checks five additional theorems in
+[installation.clj](src/yggdrasil/installation.clj). Entries have distinct
+natural number identities, even when two entries name the same content.
+An atomic decision observes the current entry and the two conditions that
+the result is complete and independently protected.
+
+- `install-requires-exact-base` derives all three conditions from acceptance.
+- `refused-install-preserves-current` shows that refusal leaves the observed
+  entry intact, for any proposed result.
+- `install-completes` shows that a complete protected result installs on a
+  matching base.
+- `intervening-ancestor` constructs a linear three-entry history where a
+  fast-forward allows a stale approval that the exact comparison rejects.
+
+- `install-after-transfer` combines the handover invariant with exact
+  installation. A destination holding a protected result can install it
+  at a matching entry when the attempt has completed.
+
+These results assume one atomic comparison and installation. They neither
+supply backend atomicity nor verify a complete multi-store implementation.
+
+## Replay against the implementation
+
+From the repository root, run the executable definitions with the adapters.
+
+```sh
+clojure -M:test:world-versions:oracle -d test -d formal/test \
+  -n yggdrasil.checkpoint-oracle-test -n yggdrasil.version-contract-test
+```
+
+The [oracle](test/yggdrasil/checkpoint_oracle_test.clj) uses the same
+`mark-roots` and `sweep-mark` definitions that occur in the inductive
+transitions. It checks private root ownership and reads native payloads
+before, during and after transfer. The disk-backed GSet test runs a real
+collector when the source alone, both owners or the destination alone hold
+the version. It inspects the frozen mark and the stored object. The Spindel
+integration uses `install-held` with actual entry IDs and compares the
+decision, resulting map, payload and cleanup. These are bounded executions.
+No runtime dependency on Ansatz is required.
+
+The durable directory test moves a CRDT root after the actual mark and
+before Konserve sweeps. It also observes reclamation after the final
+release. To exercise `install-held` and `installable` on a real Datahike
+writer, add `:guarded-writer` after `:world-versions` in the command above.
+Prepare the pinned Datahike revision first with
+`clojure -X:deps prep :aliases '[:test :world-versions :guarded-writer :oracle]'`.
+The test maps the actual commit UUIDs to 0, 1 and 2 and checks both the
+acknowledgment and the visible database after each decision. It includes
+an intervening ancestor and a stale request already at its desired result.

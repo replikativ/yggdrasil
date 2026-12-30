@@ -204,3 +204,52 @@
         (is (= [obsolete] (mapv :snapshot-id (:swept report))))
         (is (= #{:old :main :feature} (g/elements (comp/get-subsystem checkout "child")))))
       (finally (reg/close! registry)))))
+
+(defn exercise-handover [observe]
+  ;; Replay the consistent observation in formal/src/yggdrasil/handover.clj.
+  ;; A second, obsolete version forces a real sweep even while the first is held.
+  (doseq [phase [:before-mark :both-held :after-mark]]
+    (testing (name phase)
+      (let [workspace (ws/create-workspace)
+            old (g/conj (g/gset "handover" {:store-config (file-cfg)}) :old)
+            held (g/conj old :held)
+            head (g/conj held :live)
+            id (p/snapshot-id held)
+            opts {:grace-period-ms 0 :remove-before (java.util.Date. Long/MAX_VALUE)}
+            begin reg/begin-sweep!
+            marks (atom [])
+            transfer! (fn []
+                        (ws/hold-ref! workspace :destination held)
+                        (ws/release-ref! workspace :source))]
+        (try
+          (reset! (:hlc-atom workspace) (t/->HLC 0 0))
+          (ws/add-system! workspace head)
+          (ws/hold-ref! workspace :source held)
+          (ws/hold-ref! workspace :obsolete old)
+          (ws/release-ref! workspace :obsolete)
+          (when (= phase :both-held) (ws/hold-ref! workspace :destination held))
+          (let [report (with-redefs [reg/begin-sweep!
+                                     (fn [& args]
+                                       (when (= phase :before-mark) (transfer!))
+                                       (let [mark (apply begin args)]
+                                         (swap! marks conj (contains? (:retained mark) id))
+                                         (when (= phase :after-mark) (transfer!))
+                                         (when (= phase :both-held) (ws/release-ref! workspace :source))
+                                         mark))]
+                         (collect (ws/gc! workspace opts)))]
+            (observe phase (first @marks)
+                     (some? (k/get (:kv-store head) (parse-uuid id) nil {:sync? true})))
+            (is (= [true] @marks))
+            (is (= {} (:errors report)))
+            (is (= [(p/snapshot-id old)] (mapv :snapshot-id (:swept report)))))
+          (is (= #{:destination} (set (keys (ws/held-refs workspace)))))
+          (is (= #{:old :held} (p/as-of head id)))
+          (ws/release-ref! workspace :destination)
+          (let [report (collect (ws/gc! workspace opts))]
+            (is (= {} (:errors report)))
+            (is (= #{id} (set (map :snapshot-id (:swept report)))))
+            (is (nil? (k/get (:kv-store head) (parse-uuid id) nil {:sync? true}))))
+          (finally (ws/close! workspace)))))))
+
+(deftest transfer-held-version-across-the-mark-boundary
+  (exercise-handover (fn [_ _ _])))

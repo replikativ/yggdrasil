@@ -385,6 +385,9 @@
                 "--allow-empty")
           this))))
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [_]
     (let [rows (dolt-sql-values repo-path "SELECT hash FROM dolt_branches")]

@@ -84,14 +84,49 @@ jobs:
             clojure -X:deps prep :aliases '[:test]'
             clojure -P -M:test
       - run:
+          name: Check the version retention model
+          command: cd formal && clojure -M:check
+      - run:
+          # The Docker executor cannot mount a Bubblewrap overlay. Run the two
+          # process tests on a host with bwrap --overlay and user namespaces.
           name: Run Git and historical workspace adapter tests
           command: >-
             clojure -M:test
             -n yggdrasil.adapters.git-test
             -n yggdrasil.adapters.geschichte-test
             -n yggdrasil.historical-overlay-test
+            -n yggdrasil.adapters.historical-branch-test
+            -n yggdrasil.adapters.overlayfs-test
+            -e :bubblewrap
+            -n yggdrasil.gc-test
+            -n yggdrasil.native-gc-contract-test
+            -n yggdrasil.coordinated-gc-test
             -n yggdrasil.adapters.datahike-cleanup-test
             -n yggdrasil.adapters.overlay-parent-lifetime-test
+            -n yggdrasil.adapters.datahike-versions-test
+      - run:
+          name: Test isolated writes and retention on the world-store dependency set
+          command: >-
+            clojure -M:test:world-versions:oracle -d test -d formal/test
+            -n yggdrasil.checkpoint-oracle-test
+            -n yggdrasil.checkpoint-test
+            -n yggdrasil.convergent.branch-source-test
+            -n yggdrasil.convergent.checkpoints-test
+            -n yggdrasil.adapters.datahike-publication-test
+            -n yggdrasil.version-contract-test
+            -n yggdrasil.adapters.git-versions-test
+            -n yggdrasil.adapters.datahike-versions-test
+            -n yggdrasil.convergent.versions-test
+            -n yggdrasil.convergent.overlay-isolation-test
+
+      - run:
+          name: Check publication against the guarded writer and the formal model
+          command: |
+            clojure -X:deps prep :aliases '[:test :world-versions :guarded-writer :oracle]'
+            clojure -M:test:world-versions:guarded-writer:oracle -d test -d formal/test \
+              -n yggdrasil.checkpoint-oracle-test \
+              -n yggdrasil.adapters.datahike-publication-test \
+              -n yggdrasil.version-contract-test
 
   test-cljs:
     docker:

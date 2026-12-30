@@ -521,7 +521,7 @@
         (finally (close! sys))))))
 
 (defn test-branch-data-isolation
-  [{:keys [create-system write-entry read-entry count-entries commit close!] :as fix}]
+  [{:keys [create-system write-entry read-entry commit close!] :as fix}]
   (when (has-capability? fix :branchable)
     (testing "data written on one branch is not visible on another"
       (let [sys (create-system)]
@@ -577,7 +577,7 @@
           (finally (close! sys)))))))
 
 (defn test-as-of-data-consistency
-  [{:keys [create-system write-entry read-entry count-entries commit close!]}]
+  [{:keys [create-system write-entry read-entry read-view-entry count-entries commit close!]}]
   (testing "as-of snapshot shows data consistent with that point in time"
     (let [sys (create-system)]
       (try
@@ -590,7 +590,9 @@
           ;; as-of snap1 should exist
           (let [view1 (p/as-of sys snap1)]
             (is (some? view1) "as-of should return a view")
-            ;; If the view is a full system, verify data consistency
+            (when read-view-entry
+              (is (= "v1" (read-view-entry view1 "first")))
+              (is (nil? (read-view-entry view1 "second"))))
             (when (satisfies? p/SystemIdentity view1)
               (is (= 1 (count-entries view1))
                   "Historical view at snap1 should have 1 entry")
@@ -601,6 +603,9 @@
           ;; as-of snap2 should have both
           (let [view2 (p/as-of sys snap2)]
             (is (some? view2) "as-of snap2 should return a view")
+            (when read-view-entry
+              (is (= "v1" (read-view-entry view2 "first")))
+              (is (= "v2" (read-view-entry view2 "second"))))
             (when (satisfies? p/SystemIdentity view2)
               (is (= 2 (count-entries view2))
                   "View at snap2 should have 2 entries")
@@ -713,7 +718,6 @@
           (let [sys (-> sys mutate (commit "base"))
                 sys (p/branch! sys :feature)
                 sys (-> sys (p/checkout :feature) mutate (commit "feature commit"))
-                feat-head (p/snapshot-id sys)
                 sys (p/checkout sys :main)
                 roots (p/gc-roots sys)]
             (is (>= (count roots) 2)
@@ -726,6 +730,7 @@
       (let [sys (create-system)]
         (try
           (let [sys (-> sys mutate (commit "commit"))
+                _ (p/require-retaining-sweep! sys)
                 result (p/gc-sweep! sys #{(p/snapshot-id sys)})]
             (is (some? result) "gc-sweep! should provide a report or an asynchronous computation"))
           (finally (close! sys)))))))
@@ -772,6 +777,59 @@
 ;; ============================================================
 ;; Full test suite
 ;; ============================================================
+
+(defn- checkpoint-error [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+
+(defn test-checkpoint-contract
+  "Call with a configured system containing the string base, a native payload
+   reader and a writer replacing that string. Each fixture owns its cleanup."
+  [store read-value put]
+  (is (p/supports-isolated-writes? store))
+  (let [base (p/checkpoint-id store)
+        seen #(p/with-checkpoint store % read-value)
+        ready (java.util.concurrent.CountDownLatch. 2)
+        start (fn [root]
+                (future
+                  (p/write-at! store root base
+                               (fn [handle]
+                                 (put handle root)
+                                 (.countDown ready)
+                                 (when-not (.await ready 10 java.util.concurrent.TimeUnit/SECONDS)
+                                   (throw (ex-info "Sibling could not write concurrently" {})))
+                                 :result))))
+        left (start "left")
+        right (start "right")
+        [a result] (deref left 30000 nil)
+        [b] (deref right 30000 nil)]
+    (is (= :result result))
+    (is (= ["base" "left" "right"] (mapv seen [base a b])))
+    (is (= ::p/root-exists (checkpoint-error #(p/retain! store "left" b))))
+    (is (= ::p/root-exists (checkpoint-error #(p/retain! store "left" nil)))
+        "A bad base must never give cleanup rights to somebody else's root")
+    (is (= ::p/root-exists
+           (checkpoint-error #(p/write-at! store "left" b (fn [_] (is false "collision entered writer"))))))
+    (is (= "left" (seen a)))
+    (is (= ::aborted
+           (checkpoint-error #(p/write-at! store "failed" a
+                                           (fn [w] (put w "unapproved") (throw (ex-info "stop" {:type ::aborted})))))))
+    (let [collision (checkpoint-error
+                     #(p/write-at! store "nested" a
+                                   (fn [_] (throw (ex-info "Nested collision" {:type ::p/root-exists})))))]
+      (is (some? collision))
+      (is (not= ::p/root-exists collision) "only a refused reservation disclaims ownership"))
+    (p/release! store ["nested"])
+    (p/retain! store "review" a)
+    (p/release! store ["left" "right" "failed"])
+    (is (= #{"review"} (set (p/root-names store))))
+    (is (= "left" (seen a)))
+    (let [[c] (p/write-at! store "child" a (fn [w] (put w "child") nil))]
+      (p/release! store ["review"])
+      (is (= ["left" "child"] (mapv seen [a c])) "an owned descendant protects its history"))
+    (dotimes [_ 2] (p/release! store ["left" "right" "failed" "review" "child"]))
+    (is (empty? (p/root-names store)))
+    (is (= base (p/checkpoint-id store)))
+    (is (= "base" (seen base)))))
 
 (def all-tests
   "All compliance test functions, organized by protocol layer."
@@ -828,11 +886,15 @@
      :delete-entry   - (fn [system key] new-system) or nil for append-only stores
 
    Optional keys:
+     :read-view-entry - (fn [historical-view key] value-or-nil) for native views
+     :with-checkpoints - function invoking test-checkpoint-contract on an isolated fixture
      :supports-concurrent? - false to skip concurrent stress tests (default true)
 
    Tests for optional protocol layers (branchable, graphable, mergeable)
    are skipped automatically based on the system's capabilities."
   [fixture-map]
+  (when-let [with-checkpoints (:with-checkpoints fixture-map)]
+    (with-checkpoints test-checkpoint-contract))
   (doseq [[_layer tests] all-tests
           test-fn tests]
     (test-fn fixture-map)))

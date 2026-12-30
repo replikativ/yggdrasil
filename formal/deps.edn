@@ -1,0 +1,5 @@
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.6"}
+        org.replikativ/ansatz {:mvn/version "0.2.686"}}
+ :aliases {:check {:jvm-opts ["-Xmx768m" "-Xss16m"]
+                   :main-opts ["-e" "(require 'yggdrasil.handover 'yggdrasil.installation)"]}}}

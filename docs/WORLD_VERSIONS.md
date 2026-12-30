@@ -1,0 +1,249 @@
+# Exact versions for forkable worlds
+
+Opt-in extension to the [consistency model](CONSISTENCY.md). These are admission
+requirements for a new use of an adapter. The [audit](WORLD_ADAPTERS.md) records
+the gaps. No existing capability flag implies admission.
+
+## Yggdrasil 0.5 protocol design
+
+The public operations live in `yggdrasil.protocols`. Requiring an adapter
+loads its implementation. Existing `Snapshotable`, `SystemIdentity` and
+`Overlayable` implementations keep their method sets. An adapter opts into
+stronger guarantees using the protocols below. An application never needs
+a second copy of a backend adapter.
+
+| Operation | Meaning |
+|---|---|
+| `snapshot-id`, `as-of` | Existing logical snapshot and its read projection |
+| `with-checkpoints` | Validate configuration once and return the same type of system bound to a physical capture scope |
+| `Checkpointable` | `checkpoint-key` identifies physical storage, canonical ref and capture scope. `checkpoint-id` resolves its current exact head. `with-checkpoint` scopes a read at that ID. |
+| `Retainable` | `retain!`, `release!` and `root-names` manage independent named protections |
+| `IsolatedWrites` | `write-at!` takes a fresh root, exact base and callback and returns the protected result ID and callback result |
+| `ConditionalPublication` | `publish!` compares the exact canonical ID and fast-forwards atomically to a protected prepared descendant. Requires independent backend support. |
+
+Use `supports-checkpoints?` for pure capability inspection and
+`with-checkpoints` for actual admission. A configured value belongs to the
+selected branch. After checkout or changes to a value, configure the new
+system again. Keep the host connection open through the final release.
+The [audit](WORLD_ADAPTERS.md) lists execution modes and deployment limits.
+
+A system label can have aliases. A logical snapshot can omit dirty files,
+and an immutable content address can occur at two different points in a DAG.
+These facts prevent generic conversion of a label and snapshot ID into an
+exact checkpoint. In particular, Geschichte and its physical Datahike system
+share a checkpoint key. Geschichte's ordinary snapshot stays a logical commit.
+The existing portable checkpoint descriptor used by `overlay-at-checkpoint`
+also carries adapter-specific restore information. Do not interchange that
+descriptor and a store-local checkpoint ID.
+
+```clojure
+(require '[yggdrasil.protocols :as p]
+         '[yggdrasil.convergent.lwwr :as reg])
+
+(def s (p/with-checkpoints (reg/lwwr "example" {:init :base}) {:ephemeral true}))
+(def a (p/checkpoint-id s))
+(def root (str "example-" (random-uuid)))
+;; The host records this fresh name before the attempt.
+(def result (p/write-at! s root a (fn [w] (swap! w reg/set-register :new) :ok)))
+(p/with-checkpoint s (first result) reg/value) ; => :new
+(p/release! s [root])
+```
+
+A host must also release after a failed attempt once physical work ends.
+A `::p/root-exists` reservation refusal means another owner already holds
+the name. Discard the obligation and **never** release that root. Use fresh
+names in an exclusive namespace, starting with an ASCII letter or digit and
+up to 119 more letters, digits, underscores or hyphens. Never reuse one.
+
+A separate owner calls `(p/retain! s its-root b)` before the first owner
+releases its root. `p/root-names` is an inventory. The caller must still
+establish which roots are safe to remove. A process-local value loses its
+history at exit.
+
+## Durable CRDT sources
+
+A branch head binds the payload and the actual DAG tip in the same read.
+A flush can advance the payload without authoring a commit. The old tip alone
+cannot reconstruct the current payload. A bare content snapshot can support
+a historical read, but supplies no unique parent. Ordinary `branch!` imports
+such content under the canonical base, preserving tombstones. Only a named
+source carries its recorded history. An implicit source copies the working
+value including pending writes. Reject a lineage-dependent operation on an
+ambiguous source before touching the destination. Never pair
+an old payload with the receiver's latest tip. A branch keyword must
+resolve to a registered, complete head, including both additions and
+removals on two-part CRDTs. Missing and empty are distinct. An invalid
+checkout must fail before flushing the current dirty value.
+
+### Local durable checkpoint contract
+
+Use `(p/with-checkpoints committed-system {:exclusive? true})` on the JVM.
+This asserts sole process ownership of a local Konserve file or memory store,
+one live handle per store, stable CRDT type and cell layout, and collection
+only through the owning Yggdrasil system or shared composite. Serialize ordinary
+branch maintenance and canonical writes with collection. Do not reset, delete
+or reuse the canonical branch. Use the default comparator and stable registered
+functions. Configuration records the type and function IDs under the physical
+head cell in the checkpoint directory. An alias must match them, even for
+an empty set. Finish any pending changes with `p/commit!` before registration
+or refresh. Capture rejects an uncommitted payload and checks that the
+previously captured tip remains an ancestor. The initial empty tip is valid.
+
+A checkpoint names a DAG commit. A read opens its immutable sets lazily.
+A write receives an atom holding a private CRDT. Use synchronous value
+operations and let the adapter commit the result. Neither operation switches
+the parent's checkout. The store keeps a durable directory containing one
+canonical history anchor per registered head and independent named holds.
+A write reserves the base before calling application code and replaces it
+with the protected result before returning. Interruptions can leave a hold
+at either tip. Reopen the same store and reconcile the recorded names.
+
+The physical sweep reads the whole directory once, including all co-located
+children, and always follows protected history past the normal cutoff.
+Handovers may overlap that read. A writer and a physical sweep cannot
+overlap, even when reusing old unmarked nodes. Contention fails with a
+retryable busy error. The canonical anchor persists across releases, so
+registration opts that branch into permanent historical retention.
+
+Durable checkpoint admission requires a protected manifest for the payload
+and lineage, with collection tests for standalone and composite stores.
+Ordinary snapshot reads or branches alone do not establish admission.
+
+## A fork copies a value
+
+A world stores a map of registration to version. At the cut it copies that map
+by structural sharing. It does no native I/O, opens no handles, and creates no
+roots. An ancestor's lifetime protects the inherited versions until all users
+(including descendants, saved continuations and physical operations) have ended.
+The runtime must retain separately before a value outlives that lifetime.
+
+Example with one store and a parent at A
+
+1. Copy the parent to L and R. Both read A even after the parent advances to B.
+2. L computes C from A in isolation. If the observed entry still matches,
+   L installs C in one world commit. R still sees A. A failed comparison can
+   repeat the callback on a fresh base. A failed attempt never changes a world.
+3. To adopt C into R, R first protects C independently, then compares its
+   entry with the reviewed base A and installs C. L can close. If R had
+   advanced, the comparison would fail and R would owe cleanup of its own hold.
+4. To publish to the parent at B, prepare a new result D against B, resolve
+   conflicts and review D. Publication conditional on A must fail, even when
+   B is an ancestor of D.
+
+## What an adapter must guarantee
+
+Operations below describe observable behavior. They do not prescribe a second
+kind of branch or an implementation language. Reuse Snapshotable, Branchable,
+Graphable and native operations where they meet these laws. Require positive,
+configuration-specific admission for each level. Unsupported requests fail
+before allocation. A frozen [historical overlay](HISTORICAL_WORKSPACES.md)
+alone does not establish any level.
+
+### Read and retain (Spindel V1–3, V8–10, V17–18)
+
+* **Identity.** A registration identifies a physical store, its canonical ref
+  and capture scope across reopen. Reject aliases that cannot be distinguished.
+  A version is opaque plain data within that identity. Equal versions imply
+  equal observable state and lineage. Equal content alone need not imply the
+  same version. A version conveys neither authority nor protection.
+* **Head and view.** Resolve the canonical head once on registration or refresh.
+  Distinguish an absent ref, unavailable data and operational failure. Read
+  exactly the requested version in a scoped read-only view. Missing payload
+  encountered during a read fails the read. Never substitute the current head,
+  empty data or a partial state. Return plain results and close acquired resources
+  even on exceptions. Independent views must not change a shared checkout.
+* **Retention.** While the input is protected, acquire an independent, named
+  root. It can be a native ref, a pin with sufficient reachability, or a branch.
+  Keep everything required to read, branch and verify lineage, including side
+  indexes and tombstones. A pin that keeps only the tip cannot substitute for
+  a history root. A cheap fork requires canonical history to remain protected
+  as the head advances. Where this cannot be guaranteed, retain the observed
+  base at registration and refresh under a collection fence, or refuse.
+* **Collection.** Protect continuously through handover, including a collector
+  that observes the destination before acquisition and the source after release.
+  Coordinate the root set and the sweep, or exclude incompatible collectors,
+  history cutoffs and pruning for the full lifetime including crash recovery.
+  Test this with the real collector. A local registry cannot fence independent
+  collectors. See [storage GC](STORAGE_GC.md).
+* **Ownership.** Record unique owner and operation IDs before side effects.
+  Reserve names without replacement. A collision grants no cleanup rights.
+  Never infer ownership solely from a matching prefix. On restart enumerate
+  owned resources including partial allocations, reconcile unknown outcomes,
+  then release only a proven dead session's unneeded resources. Retrying a
+  completed release is harmless. Report failures and preserve the obligation.
+  An absent branch alone cannot confirm a workspace or process has ended.
+
+### Isolated writes (V4–7)
+
+* Each attempt has exclusive mutable state initialized at the exact base.
+  A native writer may be allocated lazily. A branch per attempt is sufficient
+  if the branch can never be reused by another attempt. A backend can instead
+  construct immutable output directly and retain it under the attempt ID.
+* Finish the callback, drain native writes, check completeness and ancestry,
+  protect the result and close the writer before reporting success. The resulting
+  version includes all in-scope writes and descends from the base, allowing
+  equality for a no-op. Uncommitted changes require explicit capture or refusal.
+  A Geschichte workspace includes its dirty files and index when the registered
+  scope is the physical database. A logical Git commit has a different scope.
+* The host may retry. Callbacks must confine effects to the provided handle,
+  join their work and never leak handles. Timeouts and cancellation end waiting.
+  Physical completion determines when release is safe. An unresolved operation
+  keeps its resources. A losing attempt is cleaned up by its owner.
+* Follow Yggdrasil's value-or-CPS convention. On an async platform, wait for
+  actual completion, including disposal. A blocking JVM implementation alone
+  does not establish browser support.
+
+### Preparation and publication (V11–16)
+
+* Freeze the exact before/after entries and read dependencies for review.
+  Prepare on a private version of the target, using a native merge, CRDT join
+  or application resolver. Neither input changes. Changing the base or result
+  requires a new decision. Preserve the target's history.
+* Adoption into a fork compares every required entry and atomically changes
+  the target map. Signal merging cannot publish stores. Canonical publication
+  is an additional backend capability. Atomically compare the **exact** expected
+  head and move to the prepared version, or refuse without moving it. Reading
+  and then fast-forwarding leaves a race. Exclude head resets and ref reuse
+  or compare an incarnation as well. Guard visible checkout repair separately.
+* Use `supports-conditional-publication?` on the configured system. The
+  JVM Datahike and physical Geschichte path requires a revision-fenced
+  writer with `datahike.api/compare-and-fast-forward!`. Ordinary fast-forward support
+  alone is insufficient. Success returns the prepared ID. A definite
+  comparison failure reports `::p/stale-head`. Do not infer failure to
+  publish from transport errors, cancellation or an unknown outcome.
+* The host persists approval, identities, protected versions and order before
+  publication. After a lost reply, remain uncertain until the attempt cannot
+  still take effect. With monotone history, reachability establishes inclusion,
+  never who authorized or performed the write. Use `includes-checkpoint?`
+  on a freshly observed canonical head and the protected result. The
+  comparison follows physical commit parents, including for a dirty
+  Geschichte workspace. Missing history fails observation. Reconcile effects before retry.
+  A multi-store publication may be incomplete. Record per-store results and
+  outstanding work. Never reset an advanced branch to compensate. Unchanged
+  dependencies require host exclusion for stability across publications.
+
+The [kernel-checked models](../formal/README.md) compose a single protected
+handover with exact installation. The oracle compares the executable
+definitions with adapter payloads, real GC marks and Spindel entry IDs.
+
+## Evidence required for admission
+
+Use the same fixture laws for every backend with native payload reads. Fail a
+claimed capability whose fixture is missing. Report an unavailable platform
+separately from a pass.
+
+| Scenario | Required observation |
+|---|---|
+| Capture A, advance to B, view and branch at A | Actual payload A, canonical B, unchanged parent workspace |
+| Missing data, name collision, invalid alias | No substitution, no foreign cleanup, no partial success |
+| Concurrent siblings and two same-world writers | Isolated data, one installation per matching entry, retry on changed base |
+| Fork or cancel during write, fail after allocation | No leaked handle, no premature release, no partial world |
+| Retain, collect during transfer, release original, reopen | Exact payload and required lineage remain, final release permits collection |
+| Kill at each native boundary, reopen and repeat cleanup | No live resource reclaimed, every outstanding resource discoverable |
+| Race expected A against B on the path A–B–C | Conditional A to C refuses at B, including after lost replies |
+| Two stores with one refusal | Exact published subset and remaining obligations survive restart |
+
+Count native calls independently of time. Fork and untouched descendants must
+add zero reads, writes and pins. Measure first read, first write, repeated writes,
+contention retries, maximum live roots, bytes retained and time until physical
+cleanup. Compare identical programs and seeds with and without stores.

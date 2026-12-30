@@ -488,6 +488,9 @@
       (save-state! @state-atom)
       this))
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [_]
     ;; All branch head CIDs are GC roots

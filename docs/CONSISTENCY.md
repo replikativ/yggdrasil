@@ -1,5 +1,7 @@
 # Consistency Model
 
+For Spindel forks, see the 0.5 [checkpoint contract](WORLD_VERSIONS.md) and [adapter audit](WORLD_ADAPTERS.md).
+
 Yggdrasil provides **Parallel Snapshot Isolation (PSI)** semantics across heterogeneous storage systems. This document explains the consistency guarantees and how they map to the protocol stack.
 
 ## Parallel Snapshot Isolation
