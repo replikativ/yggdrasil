@@ -120,6 +120,11 @@ jobs:
             -n yggdrasil.convergent.overlay-isolation-test
 
       - run:
+          name: Verify Git worktrees with a relative JVM temporary directory
+          command: |
+            mkdir -p target/test-tmp
+            clojure -J-Djava.io.tmpdir=target/test-tmp -M:test:world-versions -n yggdrasil.adapters.git-versions-test
+      - run:
           name: Check publication against the guarded writer and the formal model
           command: |
             clojure -X:deps prep :aliases '[:test :world-versions :guarded-writer :oracle]'

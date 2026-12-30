@@ -46,7 +46,9 @@
                        (.redirectInput ^File in-file)
                        (.redirectOutput ^File out)
                        (.redirectError ^File err))
-             _ (when index (.put (.environment builder) "GIT_INDEX_FILE" (str index)))
+             ;; Git resolves this after -C changes directory. The JVM's
+             ;; java.io.tmpdir can be relative to the caller instead.
+             _ (when index (.put (.environment builder) "GIT_INDEX_FILE" (.getAbsolutePath (io/file index))))
              process (.start builder)]
          (wait-for! process)
          {:exit (.exitValue process) :out (str/trim (slurp out)) :err (str/trim (slurp err))})))))

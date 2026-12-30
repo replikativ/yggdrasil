@@ -136,8 +136,9 @@
     (fn [system _ dir _]
       (git dir "symbolic-ref" "refs/heads/alias" "refs/heads/main")
       (is (= ::v/unsupported (outcome #(v/head (v/for-system (assoc system :current-branch "alias"))))))
-      (let [shared (str dir "-shared")]
-        (git dir "clone" "-q" "--shared" dir shared)
+      (let [source (.getAbsolutePath (io/file dir))
+            shared (str source "-shared")]
+        (git dir "clone" "-q" "--shared" source shared)
         (is (= ::v/unsupported (outcome #(v/for-system (g/create shared)))))))))
 
 (deftest native-checkpoint-scope
