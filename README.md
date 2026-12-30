@@ -1025,6 +1025,8 @@ Yggdrasil provides **Parallel Snapshot Isolation (PSI)** semantics across all ad
 - **Causal ordering**: Commits form a DAG with HLC timestamps for cross-system ordering
 - **Write-conflict detection**: `Mergeable.conflicts` detects concurrent modifications
 
+For Spindel forks, see the 0.5 [checkpoint contract](docs/WORLD_VERSIONS.md) and [adapter audit](docs/WORLD_ADAPTERS.md).
+
 See [CONSISTENCY.md](docs/CONSISTENCY.md) for detailed semantics, adapter-specific guarantees, and academic references.
 
 ## Categorical Semantics
