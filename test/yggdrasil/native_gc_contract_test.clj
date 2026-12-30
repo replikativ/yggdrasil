@@ -73,16 +73,22 @@
       (is (= 1 @runs)))))
 
 (deftest native-or-server-managed-deletion
-  (let [present (atom #{"head" "held" "old"})
+  ;; The adapter counts only canonical Dolt hashes when reporting deletion.
+  (let [old (apply str (repeat 32 "a"))
+        held (apply str (repeat 32 "b"))
+        head (apply str (repeat 32 "c"))
+        absent (apply str (repeat 32 "d"))
+        present (atom #{head held old})
         tags (atom {})]
     (with-redefs [dolt/stored-commit? (fn [_ id] (contains? @present id))
                   dolt/dolt (fn [_ command & [tag id]]
                               (case command
                                 "tag" (if (= tag "-d") (swap! tags dissoc id) (swap! tags assoc tag id))
-                                "gc" (swap! present #(set (filter (conj (set (vals @tags)) "head") %)))))]
-      (is (= #{"old"} (:deleted-snapshot-ids
-                       (p/gc-sweep! (dolt/map->DoltSystem {}) #{"held"} targets))))
-      (is (= #{"held" "head"} @present))
+                                "gc" (swap! present #(set (filter (conj (set (vals @tags)) head) %)))))]
+      (is (= {:deleted-snapshot-ids #{old} :already-absent-snapshot-ids #{absent}}
+             (p/gc-sweep! (dolt/map->DoltSystem {}) #{held}
+                          {:candidate-ids #{old held head absent "invalid"}})))
+      (is (= #{held head} @present))
       (is (empty? @tags))))
   (doseq [sys [(iceberg/map->IcebergSystem {}) (lakefs/map->LakeFSSystem {})]]
     (is (empty? (:deleted-snapshot-ids (p/gc-sweep! sys #{"held"} targets))))))

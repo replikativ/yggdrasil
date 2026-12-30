@@ -3,7 +3,51 @@
 All notable changes to yggdrasil are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/); versions are `0.MINOR.<commit-count>`.
 
-## [Unreleased] (0.4.x)
+## [Unreleased] (0.5.x)
+
+### Upgrade notes for durable CRDTs
+
+- GSet, TwoPSet, ORSet, ORMap and merging ORMap now validate explicit
+  branch sources before writing a destination or flushing the current
+  branch. An omitted source copies the current working value. An explicit
+  name reads the stored head. Importing a content snapshot preserves
+  tombstones and starts from the canonical base without inventing parents.
+- New stores write an explicit empty head before registration. **Check 0.4
+  stores before upgrading.** A branch that was opened but never written in
+  0.4 may have a registry entry without a head. This is indistinguishable
+  from a lost head. Back up the store and verify its history independently.
+  Only for a verified empty branch, open that branch using 0.4 and call
+  `p/commit!` to persist its empty head. Restore lost heads from a known
+  good backup. Version 0.5 refuses an incomplete registered head.
+
+### Exact versions for forkable worlds
+
+- Added `Checkpointable`, `Retainable` and `IsolatedWrites` to
+  `yggdrasil.protocols`. Load the ordinary adapter, check
+  `supports-isolated-writes?` and call `with-checkpoints` once. Existing
+  logical snapshot IDs retain their meaning. The prototype
+  `yggdrasil.versions` entry point is deprecated.
+- Added opt-in scoped reads, private attempts and retention for Git, Datahike,
+  physical Geschichte workspaces and ephemeral convergent values. See the
+  [tested configurations](docs/WORLD_ADAPTERS.md#implemented-since-the-baseline)
+  and the [host obligations](docs/WORLD_VERSIONS.md).
+- JVM GSet, TwoPSet, ORSet and ORMap checkpoints require committed heads
+  and exclusive local ownership. Their protected history survives collection
+  and file reopen. The new `:crdt/checkpoints` directory is local to a store.
+  **Do not run an older collector on a store with checkpoints.**
+- Added `ConditionalPublication` for configuration-specific, atomic canonical
+  fast-forward. Datahike and physical Geschichte require a revision-fenced
+  writer with `compare-and-fast-forward!`. The default dependency and the
+  released 0.8.2080 writer do not enable this capability.
+- Historical reads and branches now check Git object identity, round-trip
+  Datahike commit IDs and refuse missing Btrfs or OverlayFS bases.
+
+### Upgrade notes for external collectors
+
+- GC dispatch now requires adapters to declare `p/SweepContract`. Audit the
+  second argument of `gc-sweep!` before opting in. Passing retained IDs to a
+  legacy deletion-list implementation can destroy live data. See the
+  [GC compatibility note](docs/STORAGE_GC.md#adapter-compatibility).
 
 ### Upgrade notes for 0.4.54
 
@@ -20,6 +64,11 @@ All notable changes to yggdrasil are documented here. The format is based on
   Existing repositories must supply these pins before sweeping.
 
 ### Fixed
+
+- Datahike accepts its own snapshot IDs as historical branch bases. Git
+  resolves views to commits immediately. Btrfs and OverlayFS reject missing
+  historical bases before allocation. A failed Btrfs snapshot command leaves
+  the branch head unchanged.
 
 - Geschichte `merge-down!` refuses an overlay with uncommitted changes with
   `:type :geschichte/uncommitted-changes` and their `:paths`, also with `:force?`

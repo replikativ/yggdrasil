@@ -17,6 +17,7 @@
    HOLDS a system value (the FRP write boundary) — never the system itself, so a
    deref is a real snapshot and a mutation never entangles another handle."
   (:require [yggdrasil.protocols :as p]
+            [yggdrasil.convergent.versions :as cp]
             [yggdrasil.convergent :as c]))
 
 (declare ->ConflictFreeSystem apply-delta)
@@ -31,7 +32,22 @@
   (system-id [_] id)
   (system-type [_] stype)
   (capabilities [_] {:snapshotable true :branchable true :mergeable true
-                     :graphable false :overlayable false})
+                     :graphable false :overlayable false
+                     :checkpoints true :retainable true :isolated-writes true})
+
+  p/Checkpointable
+  (-checkpoint-config [this opts] (cp/configure this opts))
+  (checkpoint-key [this] (:key (p/checkpoint-config this)))
+  (checkpoint-id [this] (cp/checkpoint-id (p/checkpoint-config this)))
+  (with-checkpoint [this id f] (cp/with-checkpoint (p/checkpoint-config this) id f))
+
+  p/Retainable
+  (retain! [this root id] (cp/retain! (p/checkpoint-config this) root id))
+  (release! [this roots] (cp/release! (p/checkpoint-config this) roots))
+  (root-names [this] (cp/root-names (p/checkpoint-config this)))
+
+  p/IsolatedWrites
+  (write-at! [this root base f] (cp/write-at! (p/checkpoint-config this) root base f))
 
   p/Snapshotable
   (snapshot-id [_] (str (hash [current (get store current)])))

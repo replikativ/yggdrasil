@@ -811,7 +811,7 @@
                                      :ours (:geschichte.commit/id (repo/head-commit conn)) :theirs side})
           (let [before (logical-view conn)]
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"dirty parent" (p/merge-down! child {})))
-            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"clean worktree"
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"clean worktree|Another merge is pending"
                                   (do (workspace/publish! conn fork {:ref "refs/heads/tmp" :create? true
                                                                      :commit (repo/head-commit fork)})
                                       (p/merge! system :tmp))))
@@ -822,22 +822,16 @@
 ;; ============================================================
 
 (deftest parent-ids-reports-the-tip-s-actual-parents
-  ;; `repo/head-commit` pulls the REF TARGET, whose pull pattern carries only
-  ;; :db/id, :geschichte.commit/id and :geschichte.commit/snapshot — no
-  ;; :geschichte.commit/parents. Reading parents straight off it silently
-  ;; answers #{} for every repository, so the tip must be re-resolved.
   (with-repo
     (fn [conn]
       (let [first-id (commit-file! conn "a.txt" "one\n" "one")
             _ (commit-file! conn "a.txt" "two\n" "two")
             system (gy/create conn {})]
-        (testing "the trap itself: the ref-target pull carries no parents"
-          (let [tip (repo/head-commit conn)]
-            (is (empty? (:geschichte.commit/parents tip)))
-            (is (seq (:geschichte.commit/parents
-                      (repo/commit-by-id conn (:geschichte.commit/id tip))))
-                "…while the same commit, re-resolved, does")))
-        (is (= #{(str first-id)} (p/parent-ids system)))))))
+        (is (= #{(str first-id)} (p/parent-ids system)))
+        (testing "a shallow ref target still resolves parents through the full commit"
+          (let [tip (dissoc (repo/head-commit conn) :geschichte.commit/parents)]
+            (with-redefs [repo/head-commit (constantly tip)]
+              (is (= #{(str first-id)} (p/parent-ids system))))))))))
 
 (deftest common-ancestor-finds-the-merge-base
   (with-repo

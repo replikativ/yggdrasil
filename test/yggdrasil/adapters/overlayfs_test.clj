@@ -35,6 +35,9 @@
    :write-entry (fn [sys key value]
                   (ofs/write-file! sys (str "entries/" key) value)
                   sys)
+   :read-view-entry (fn [dir key]
+                      (let [file (java.io.File. (str dir "/entries/" key))]
+                        (when (.isFile file) (slurp file))))
    :read-entry (fn [sys key]
                  (ofs/read-file sys (str "entries/" key)))
    :count-entries (fn [sys]

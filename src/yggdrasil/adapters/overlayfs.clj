@@ -51,13 +51,10 @@
 (defn- copy-recursive!
   "Copy directory tree from src to dest."
   [src dest]
-  (let [src-file (File. (str src))
-        dest-file (File. (str dest))]
-    (when (.exists src-file)
-      (.mkdirs dest-file)
-      (let [result (sh "cp" "-a" (str src "/.")  (str dest "/"))]
-        (when-not (zero? (:exit result))
-          (throw (ex-info "cp failed" {:src src :dest dest :err (:err result)})))))))
+  (.mkdirs (File. (str dest)))
+  (let [result (sh "cp" "-a" (str src "/.") (str dest "/"))]
+    (when-not (zero? (:exit result))
+      (throw (ex-info "cp failed" {:src src :dest dest :err (:err result)})))))
 
 (defn- list-upper-files
   "List all files in the upper directory relative to it.
@@ -264,7 +261,8 @@
           commits (read-commits workspace-path branch)
           commit (first (filter #(= (:id %) (str snap-id)) commits))]
       (when commit
-        (str (snapshots-dir workspace-path branch) "/" (:id commit)))))
+        (let [path (str (snapshots-dir workspace-path branch) "/" (:id commit))]
+          (when (.isDirectory (File. path)) path)))))
 
   (snapshot-meta [this snap-id] (p/snapshot-meta this snap-id nil))
   (snapshot-meta [_ snap-id _opts]
@@ -324,16 +322,18 @@
           source-snaps (snapshots-dir workspace-path source-branch)
           snap-path (str source-snaps "/" from)
           new-upper (upper-dir workspace-path branch-str)
-          new-snaps (snapshots-dir workspace-path branch-str)]
-      (ensure-dirs! new-upper
-                    (work-dir workspace-path branch-str)
-                    new-snaps)
-      (when (.exists (File. (str snap-path)))
-        (copy-recursive! snap-path new-upper))
-      ;; Copy commits and snapshots up to the snapshot point
-      (let [source-commits (read-commits workspace-path source-branch)
-            idx (inc (.indexOf (mapv :id source-commits) (str from)))
-            inherited (if (pos? idx) (vec (take idx source-commits)) [])]
+          new-snaps (snapshots-dir workspace-path branch-str)
+          source-commits (read-commits workspace-path source-branch)
+          idx (.indexOf (mapv :id source-commits) (str from))]
+      (when-not (and (<= 0 idx) (.isDirectory (File. snap-path)))
+        (throw (ex-info "Cannot branch from an unavailable snapshot"
+                        {:type ::p/snapshot-unavailable :snapshot from :branch source-branch})))
+      ;; Reserve an empty destination. Copying into an existing upper mixes two histories.
+      (when-not (.mkdir (File. (branch-dir workspace-path branch-str)))
+        (throw (ex-info "Cannot reserve branch" {:branch branch-str})))
+      (ensure-dirs! new-upper (work-dir workspace-path branch-str) new-snaps)
+      (copy-recursive! snap-path new-upper)
+      (let [inherited (subvec (vec source-commits) 0 (inc idx))]
         (write-commits! workspace-path branch-str inherited)
         (doseq [c inherited]
           (let [src-snap (str source-snaps "/" (:id c))
@@ -561,6 +561,9 @@
         (copy-recursive! upper snap-dir))
       (write-commits! workspace-path branch (conj commits commit))
       this))
+
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
 
   p/GarbageCollectable
   (gc-roots [_]

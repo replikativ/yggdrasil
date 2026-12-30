@@ -336,20 +336,16 @@
     (let [branch-str (clojure.core/name name)
           source-branch current-branch
           snap-path (str (snapshots-path base-path source-branch) "/" from)
-          dest-subvol (branch-path base-path branch-str)]
+          dest-subvol (branch-path base-path branch-str)
+          source-commits (read-commits base-path source-branch)
+          idx (.indexOf (mapv :id source-commits) (str from))]
+      (when-not (and (<= 0 idx) (subvolume-exists? snap-path))
+        (throw (ex-info "Cannot branch from an unavailable snapshot"
+                        {:type ::p/snapshot-unavailable :snapshot from :branch source-branch})))
       (ensure-dirs! (snapshots-path base-path branch-str))
-      (if (subvolume-exists? snap-path)
-        (do
-          ;; Snapshot a read-only snap -> creates read-only copy; make writable
-          (btrfs "subvolume" "snapshot" snap-path dest-subvol)
-          (btrfs "property" "set" "-ts" dest-subvol "ro" "false"))
-        ;; Fallback: snapshot current branch and truncate history
-        (btrfs "subvolume" "snapshot"
-               (branch-path base-path source-branch) dest-subvol))
-      ;; Truncate commits to only include up to 'from'
-      (let [source-commits (read-commits base-path source-branch)
-            idx (inc (.indexOf (mapv :id source-commits) (str from)))
-            inherited (if (pos? idx) (vec (take idx source-commits)) [])]
+      (btrfs "subvolume" "snapshot" snap-path dest-subvol)
+      (btrfs "property" "set" "-ts" dest-subvol "ro" "false")
+      (let [inherited (subvec (vec source-commits) 0 (inc idx))]
         (write-commits! base-path branch-str inherited)
         ;; Copy relevant snapshot subvolumes
         (let [source-snap-dir (snapshots-path base-path source-branch)
@@ -593,11 +589,14 @@
               branch-subvol (branch-path base-path branch)
               snap-dir (snapshots-path base-path branch)
               snap-path (str snap-dir "/" commit-id)]
-          (write-commits! base-path branch (conj commits commit))
           (ensure-dirs! snap-dir)
           (btrfs "subvolume" "snapshot" "-r" branch-subvol snap-path)
+          (write-commits! base-path branch (conj commits commit))
           (prune-snapshots! base-path branch (or max-snapshots *max-snapshots*))
           this))))
+
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
 
   p/GarbageCollectable
   (gc-roots [_]

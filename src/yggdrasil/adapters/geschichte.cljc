@@ -31,6 +31,7 @@
                :cljs [is.simm.partial-cps.async :refer [await]])
             [yggdrasil.protocols :as p]
             [yggdrasil.adapters.datahike :as datahike]
+            #?(:clj [yggdrasil.adapters.datahike.versions :as cp])
             [yggdrasil.adapters.datahike-cleanup :as cleanup]
             [yggdrasil.types :as t])
   #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]
@@ -521,10 +522,35 @@
     (or system-name
         (str "geschichte:" (get-in @conn [:config :store :id]))))
   (system-type [_] :geschichte)
-  (capabilities [_]
+  (capabilities [this]
     (assoc (t/->Capabilities true true true true true false true false true)
+           #?@(:clj [:checkpoints cp/supported? :retainable cp/supported? :isolated-writes cp/supported?
+                     :conditional-publication (cp/publication-supported? this)])
            :snapshot-overlay true :checkpoint-overlay true
            :checkpoint-overlay-modes #{#?(:clj :sync :cljs :async)}))
+
+  ;; Physical checkpoint identity includes the index and dirty files.
+  ;; Its Datahike scope is shared with direct registration of the database.
+  #?@(:clj
+      [p/Checkpointable
+       (-checkpoint-config [this opts] (cp/configure this opts))
+       (checkpoint-key [this] (:key (p/checkpoint-config this)))
+       (checkpoint-id [this] (cp/checkpoint-id (p/checkpoint-config this)))
+       (with-checkpoint [this id f] (cp/with-checkpoint (p/checkpoint-config this) id f))
+
+       p/Retainable
+       (retain! [this root id] (cp/retain! (p/checkpoint-config this) root id))
+       (release! [this roots] (cp/release! (p/checkpoint-config this) roots))
+       (root-names [this] (cp/root-names (p/checkpoint-config this)))
+
+       p/IsolatedWrites
+       (write-at! [this root base f] (cp/write-at! (p/checkpoint-config this) root base f))
+
+       p/ConditionalPublication
+       (publish! [this expected prepared]
+                 (cp/publish! (p/checkpoint-config this) expected prepared))
+       (includes-checkpoint? [this head id]
+                             (cp/includes-checkpoint? (p/checkpoint-config this) head id))])
 
   p/Snapshotable
   (snapshot-id [_] (some-> (head conn) :geschichte.commit/id str))
@@ -701,6 +727,9 @@
                                 :author (or (:author opts) "unknown")
                                 :time (:time opts)}))
      this))
+
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
 
   p/GarbageCollectable
   (gc-roots [_]

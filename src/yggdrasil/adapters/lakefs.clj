@@ -473,6 +473,9 @@
           (lakectl "commit" (branch-uri repo-name branch) "-m" msg)
           this))))
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [_]
     (let [branches-map (list-branches repo-name)]

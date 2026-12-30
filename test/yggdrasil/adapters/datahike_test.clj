@@ -1380,3 +1380,21 @@
           (is (= fork-point (p/common-ancestor sys :young (p/current-branch sys))))
           (is (= fork-point (p/common-ancestor sys (p/current-branch sys) :young))
               "the merge base does not depend on the argument order"))))))
+
+(deftest branch-from-snapshot-id-after-parent-advances
+  (seed-historical-notes!)
+  (let [sys (dha/create *conn*)
+        a (p/snapshot-id sys)]
+    (d/transact *conn* [{:historical/id "B"}])
+    (let [branches (p/branches sys)]
+      (is (thrown? Exception (p/branch! sys :missing (str (random-uuid)))))
+      (is (= branches (p/branches sys))))
+    (p/branch! sys :old a)
+    (try
+      (let [child (p/checkout sys :old)]
+        (try
+          (is (= a (p/snapshot-id child)))
+          (is (= #{"A"} (historical-note-ids (:conn child))))
+          (is (= #{"A" "B"} (historical-note-ids *conn*)))
+          (finally (d/release (:conn child) true))))
+      (finally (p/delete-branch! sys :old)))))

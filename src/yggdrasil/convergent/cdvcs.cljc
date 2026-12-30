@@ -383,6 +383,9 @@
   (-apply-delta [this delta] (apply-delta this delta))
   (-apply-delta [this delta opts] (apply-delta this delta opts))
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [this]
     (async+sync (:sync? c/default-opts) (async #{(await (p/snapshot-id this))})))

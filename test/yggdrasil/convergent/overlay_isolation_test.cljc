@@ -473,10 +473,14 @@
               _       (<? (ovl/overlay-swap! ov (on-a-branch-all crdt :side (range 600 900))))
               snap    (<? (p/snapshot-id (ovl/overlay-system ov)))
               advance (<? (fill crdt parent (range 1000 1150)))
-              ;; a second flush supersedes nodes of the first: something to sweep
+              ;; A flush can inline the root and share every stored child with
+              ;; the next tree. Export the intermediate snapshot so the sweep
+              ;; has a specific, unheld object to reclaim in every tree shape.
+              orphan  (<? (p/snapshot-id advance))
               advance (<? (fill crdt advance (range 1150 1300)))
               swept   (<gc (gc advance {:remove-before (now)}))]
-          (is (pos? (count swept)) (str label ": the sweep did delete superseded nodes"))
+          (is (contains? (set (map str swept)) orphan)
+              (str label ": the sweep reclaimed the superseded snapshot"))
           (let [missing (<? (missing-nodes (ovl/overlay-system ov) :side))]
             (is (empty? missing) (str label ": the overlay's other branch is whole")))
           (forget-nodes! parent)

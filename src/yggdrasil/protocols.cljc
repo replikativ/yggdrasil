@@ -10,8 +10,9 @@
         (checkout :feature)
         ...)
 
-  Seven layers, each optional:
+  Seven layers and optional checkpoint capabilities:
     1. Snapshotable        - point-in-time immutable snapshots
+       Checkpointable, Retainable, IsolatedWrites - exact capture and ownership
     2. Branchable          - named references (value-semantic)
     3. Graphable           - history/DAG traversal
     4. Mergeable           - combine lineages (value-semantic)
@@ -282,6 +283,19 @@
 ;; Layer 7: GarbageCollectable (optional, coordinated GC)
 ;; ============================================================
 
+(defprotocol SweepContract
+  "Declare how gc-sweep! interprets its second argument. Older adapters
+   treated it as a deletion list. Dispatchers must check before calling."
+  (sweep-input [this] "Return :retain-ids for the current retention contract."))
+
+(defn require-retaining-sweep!
+  "Reject ambiguous adapters before exposing any live IDs to a collector."
+  [system]
+  (when-not (and (satisfies? SweepContract system)
+                 (= :retain-ids (sweep-input system)))
+    (throw (ex-info "Adapter must declare that gc-sweep! retains the supplied IDs"
+                    {:type ::unknown-sweep-contract}))))
+
 (defprotocol GarbageCollectable
   "Coordinated garbage collection support. Systems implement this
    to participate in cross-system GC via the registry.
@@ -354,7 +368,9 @@
       :mergeable false
       :overlayable false}
      Optional :snapshot-overlay true advertises historical frozen workspace
-     creation through overlay-at; Snapshotable/Branchable alone do not."))
+     creation through overlay-at. Checkpointable, Retainable and IsolatedWrites
+     advertise :checkpoints, :retainable and :isolated-writes independently.
+     A positive flag requires the matching protocol and configuration checks."))
 
 (defn supports-snapshot-overlay?
   "Whether a system positively advertises owned historical workspace creation.
@@ -431,7 +447,7 @@
 
 (defprotocol CheckpointOriginValidator
   "Optional read-only source validation, distinct from workspace allocation."
-  (-validate-checkpoint-origin [system descriptor opts]
+  (-validate-checkpoint-origin [system origin opts]
     "Verify the exact source is currently readable; return descriptor unchanged.
      Preserve the adapter's value-or-CPS convention. Never allocate a workspace,
      acquire retention or return native database/connection handles."))
@@ -486,3 +502,105 @@
 ;; dropped from every convergent record). `:sync?` is now a PER-CALL choice on each
 ;; op, defaulting to `yggdrasil.convergent/default-opts`. A caller that needs the
 ;; mode passes it explicitly to the op (it always knew the platform).
+
+;; Exact checkpoints are a stronger contract than logical history. In
+;; particular a workspace may include an index, dirty files or a DAG tip.
+(defprotocol Checkpointable
+  (-checkpoint-config [system opts]
+    "Validate the capture scope and return adapter configuration. Called once
+     on the original system. Never allocate a private root here.")
+  (checkpoint-key [system]
+    "Stable physical store, canonical ref and capture scope identity.")
+  (checkpoint-id [system]
+    "Exact head in this scope. Return nil only for an absent canonical ref.")
+  (with-checkpoint [system id f]
+    "Run f once on a read-only view at id, return plain data and close the view."))
+
+(defprotocol Retainable
+  (retain! [system root id]
+    "Protect id independently, including its lineage. A definite collision
+     throws ::root-exists and grants no cleanup rights.")
+  (release! [system roots]
+    "Release only these owned roots after last use. Absence is harmless.
+     Report incomplete cleanup for retry.")
+  (root-names [system]
+    "Inventory of private names. Ownership and session death need separate proof."))
+
+(defprotocol IsolatedWrites
+  (write-at! [system root base f]
+    "Reserve a fresh root at base. Run f once privately, drain and close the
+     writer and return [protected-id result]. Require complete capture and
+     preserved ancestry. Failed attempts can leave a cleanup obligation."))
+
+(defprotocol ConditionalPublication
+  (publish! [system expected prepared]
+    "Atomically advance the canonical head from expected to its protected
+     descendant prepared. Return prepared on success. A definite mismatch
+     throws ::stale-head. The caller owns retention and outcome recovery.")
+  (includes-checkpoint? [system head id]
+    "Whether the observed physical head includes this protected result,
+     including equality. Incomplete history must throw."))
+
+(defn supports-checkpoints?
+  "Pure inspection. Admission still requires with-checkpoints. A plain
+   synchronous implementation does not advertise async I/O."
+  [system]
+  (and (satisfies? SystemIdentity system)
+       (satisfies? Snapshotable system)
+       (satisfies? Checkpointable system)
+       (true? (:checkpoints (capabilities system)))))
+
+(defn supports-isolated-writes?
+  "Whether the adapter advertises independent roots and isolated attempts."
+  [system]
+  (and (supports-checkpoints? system)
+       (satisfies? Retainable system)
+       (satisfies? IsolatedWrites system)
+       (let [caps (capabilities system)]
+         (and (true? (:retainable caps)) (true? (:isolated-writes caps))))))
+
+(defn supports-conditional-publication? [system]
+  (and (supports-checkpoints? system)
+       (satisfies? ConditionalPublication system)
+       (true? (:conditional-publication (capabilities system)))))
+
+(defn unsupported [why message data]
+  (ex-info message (assoc data :type ::unsupported :why why)))
+
+(defn gone
+  ([id] (gone id nil))
+  ([id cause]
+   (ex-info "The complete checkpoint is unavailable" {:type ::version-gone :version id} cause)))
+
+(defn incomplete [why message data]
+  (ex-info message (assoc data :type ::incomplete :why why)))
+
+(defn check-root!
+  "Check a portable private name. The caller records ownership before dispatch."
+  [root]
+  (when-not (and (string? root) (re-matches #"[A-Za-z0-9][A-Za-z0-9_-]{0,119}" root))
+    (throw (ex-info "Invalid private root name" {:type ::invalid-root :root root})))
+  root)
+
+(defn with-checkpoints
+  "Bind this native system to a capture scope. Existing snapshot and overlay
+   semantics stay unchanged. Reconfigure after switching branch or value.
+   The caller owns the original system and keeps it open through cleanup."
+  ([system] (with-checkpoints system {}))
+  ([system opts]
+   (when-not (supports-checkpoints? system)
+     (throw (unsupported :adapter "System has no exact checkpoint support" {})))
+   (when-not (map? opts)
+     (throw (unsupported :options "Expected a checkpoint options map" {})))
+   (let [source (dissoc system ::scope)
+         config (-checkpoint-config source opts)]
+     (assoc source ::scope {:source source :config config}))))
+
+(defn checkpoint-config
+  "For adapter implementations. A checkout or a value update must never
+   silently keep operating on the previously bound branch or payload."
+  [system]
+  (let [{:keys [source config]} (::scope system)]
+    (when-not (and source config (= source (dissoc system ::scope)))
+      (throw (unsupported :scope "Configure this system with with-checkpoints" {})))
+    config))

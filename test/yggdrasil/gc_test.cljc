@@ -81,6 +81,9 @@
   (commit-info [this snap-id] (p/commit-info this snap-id nil))
   (commit-info [_ _ _] nil)
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [_] (if (last snapshots) #{(last snapshots)} #{}))
   (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
@@ -209,6 +212,9 @@
                           (system-id [_] sid)
                           (system-type [_] :mock)
                           (capabilities [_] nil)
+                          p/SweepContract
+                          (sweep-input [_] :retain-ids)
+
                           p/GarbageCollectable
                           (gc-roots [_] #{"live"})
                           (gc-sweep! [this ids] (p/gc-sweep! this ids {}))
@@ -407,6 +413,9 @@
        p/Snapshotable
        (snapshot-id [_] (str "snap-" id))
        (snapshot-meta [_ _] nil)
+       p/SweepContract
+       (sweep-input [_] :retain-ids)
+
        p/GarbageCollectable
        (gc-roots [_] #{})
        (gc-sweep! [this snapshot-ids] (p/gc-sweep! this snapshot-ids nil))
@@ -448,3 +457,31 @@
            (is (= {:system-id "s" :reclaimed 7} report))
            (is (nil? (:snapshot-ids @(:seen sys))) "single-system GC passes nil snapshot-ids")
            (is (= (java.util.Date. 5) (:remove-before (:opts @(:seen sys)))))))))) ; end #?(:clj (do …)) — registry/git/Date tests are JVM-only (see header above)
+
+#?(:clj
+   (deftest refuse-legacy-delete-list-before-dispatch
+     (let [called (atom false)
+           legacy (reify
+                    p/SystemIdentity
+                    (system-id [_] "legacy")
+                    (system-type [_] :legacy)
+                    (capabilities [_] {})
+                    p/GarbageCollectable
+                    (gc-roots [_] #{"live"})
+                    (gc-sweep! [_ _] (reset! called true))
+                    (gc-sweep! [_ _ _] (reset! called true)))
+           registry (reg/create-registry)
+           group ((requiring-resolve 'yggdrasil.composite/map->CompositeSystem)
+                  {:systems {"legacy" legacy} :index-atom (atom {})})
+           refusal (fn [run]
+                     (try (run) nil
+                          (catch Exception e (:type (ex-data e)))))]
+       (try
+         (reg/register! registry (make-entry "old" "legacy" "main" 0))
+         (let [result (<gc (gc/gc-sweep! registry [legacy] {:grace-period-ms 0}))]
+           (is (= ::p/unknown-sweep-contract (-> result :errors (get "legacy") ex-data :type)))
+           (is (seq (reg/snapshot-refs registry "old"))))
+         (is (= ::p/unknown-sweep-contract (refusal #(<gc (gc/gc-system! legacy)))))
+         (is (= ::p/unknown-sweep-contract (refusal #(<gc (p/gc-sweep! group #{})))))
+         (is (false? @called))
+         (finally (reg/close! registry))))))

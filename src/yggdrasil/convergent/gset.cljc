@@ -25,8 +25,8 @@
             [yggdrasil.types :as t]
             [yggdrasil.convergent :as c]
             [yggdrasil.convergent.durable :as d]
+            #?(:clj [yggdrasil.convergent.checkpoints :as cp])
             [yggdrasil.convergent.overlay :as ovl]
-            [yggdrasil.kbridge :as kb]
             [yggdrasil.fressian :as yf]
             #?(:clj  [is.simm.partial-cps.async :refer [async await]]
                :cljs [is.simm.partial-cps.async :refer [await]])
@@ -49,7 +49,22 @@
   (system-type [_] :gset)
   (capabilities [_] {:snapshotable true :branchable true :mergeable true
                      :garbage-collectable true :overlayable true
-                     :graphable true})
+                     :graphable true
+                     #?@(:clj [:checkpoints true :retainable true :isolated-writes true])})
+
+  #?@(:clj [p/Checkpointable
+            (-checkpoint-config [this opts] (cp/configure this opts))
+            (checkpoint-key [this] (:key (p/checkpoint-config this)))
+            (checkpoint-id [this] (cp/checkpoint-id (p/checkpoint-config this)))
+            (with-checkpoint [this id f] (cp/with-checkpoint (p/checkpoint-config this) id f))
+
+            p/Retainable
+            (retain! [this root id] (cp/retain! (p/checkpoint-config this) root id))
+            (release! [this roots] (cp/release! (p/checkpoint-config this) roots))
+            (root-names [this] (cp/root-names (p/checkpoint-config this)))
+
+            p/IsolatedWrites
+            (write-at! [this root base f] (cp/write-at! (p/checkpoint-config this) root base f))])
 
   p/Snapshotable
   ;; snapshot-id = the content-addressed PSS ROOT of the current branch (an addressable
@@ -70,42 +85,15 @@
   (branches [this] (p/branches this c/default-opts))
   (branches [_ opts] (d/load-branches kv-store config opts))
   (current-branch [_] branch)
-  (branch! [this name] (p/branch! this name branch c/default-opts))     ; fork from CURRENT
+  (branch! [this name] (d/branch! this name c/default-opts))
   (branch! [this name from] (p/branch! this name from c/default-opts))
-  ;; create branch `name` from `from` (a branch keyword or a snapshot-id string) by writing
-  ;; its head cell (root node + parent link) and registering it. The new branch shares the
-  ;; immutable content-addressed nodes; writes go to fresh nodes → isolated by construction.
-  ;; STAYS on the current branch (checkout to switch).
-  (branch! [this name from opts]
-    (async+sync (:sync? opts)
-                (async
-                 ;; the fork INHERITS the source branch's tip commit (datahike: branch! authors
-                 ;; no commit — the new branch simply points at the fork-point commit).
-                 (let [[node tip]
-                       (cond
-                         (and (keyword? from) (= from branch))
-                         [(d/root-node-blob root) commit]
-                         (keyword? from)
-                         (let [h (await (d/load-head kv-store from config opts))]
-                           [(:root h) (:commit h)])
-                         :else
-                         [(await (kb/k-get kv-store (parse-uuid (str from)) opts)) commit])]
-                   (await (d/save-head! kv-store name {:root node :commit tip} config opts))
-                   (await (d/register-branch! kv-store name config opts))
-                   this))))
+  (branch! [this name from opts] (d/branch! this name from opts))
   (delete-branch! [this name] (p/delete-branch! this name c/default-opts))
   (delete-branch! [this name opts]
     (async+sync (:sync? opts)
                 (async (await (d/delete-head! kv-store name config opts)) this)))
   (checkout [this name] (p/checkout this name c/default-opts))
-  (checkout [this name opts]
-    (async+sync (:sync? opts)
-                (async
-                 ;; flush current first (don't lose work), then load the target head.
-                 (let [flushed (await (flush! this opts))
-                       h       (await (d/load-head kv-store name config opts))]
-                   (assoc flushed :root (d/restore-fused comparator (:root h) storage opts)
-                          :branch name :commit (:commit h) :dirty? false)))))
+  (checkout [this name opts] (d/checkout this name opts))
 
   p/Mergeable
   ;; branch-merge = value union of another branch (loaded from its head) into the current one.
@@ -163,6 +151,9 @@
   c/PDeltaApply
   (-apply-delta [this delta] (apply-delta this delta))
   (-apply-delta [this delta opts] (apply-delta this delta opts))
+
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
 
   p/GarbageCollectable
   (gc-roots [this]
@@ -359,7 +350,7 @@
   ([id] (gset id {} {:sync? true}))
   ([id config] (gset id config {:sync? true}))
   ([id {:keys [store-config comparator branch kv-store branches-key cell-ns]
-        :or {comparator compare branch :main}}
+        :or {comparator compare}}
     {:keys [sync?] :or {sync? true}}]
    (let [store-config (or store-config (when-not kv-store (d/mem-store-config)))
          open-opts {:sync? sync?}
@@ -371,25 +362,10 @@
      (async+sync sync?
                  (async
                   (let [{:keys [kv-store storage]} (await (d/open store-config open-config open-opts))
-                        registry (await (d/load-branches kv-store cell-config open-opts))
-                        ;; pick the current branch: the requested one if it exists, else
-                        ;; :main, else any existing, else the requested (fresh store).
-                        cur (cond (registry branch) branch
-                                  (registry :main)  :main
-                                  (seq registry)    (first registry)
-                                  :else             branch)
-                        h    (await (d/load-head kv-store cur cell-config open-opts))
+                        [cur h] (await (d/open-branch! kv-store cell-config branch [:root] open-opts))
                         root (d/restore-fused comparator (:root h) storage open-opts)]
-                    ;; a fresh store has no registry yet — register the current branch.
-                    (when-not (seq registry)
-                      (await (d/register-branch! kv-store cur cell-config open-opts)))
-                    ;; seed the canonical base commit ONCE per store, so every branch traces to
-                    ;; a shared common ancestor (merge-base is never nil for same-origin CRDTs).
-                    (let [base (d/base-commit)]
-                      (when-not (await (d/read-commit kv-store (:id base) open-opts))
-                        (await (d/append-commit! kv-store base open-opts)))
-                      (->GSet id kv-store store-config storage comparator
-                              root cur false (or (:commit h) (:id base)) cell-config))))))))
+                    (->GSet id kv-store store-config storage comparator
+                            root cur false (:commit h) cell-config)))))))
 
 ;; Register the G-Set with the system value codec. The VALUE is the CURRENT branch only —
 ;; its root node rides inline (fused; the receiver seeds it), the whole tree replicates via

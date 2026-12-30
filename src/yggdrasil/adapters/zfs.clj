@@ -361,6 +361,9 @@
             (catch Exception _))
           this))))
 
+  p/SweepContract
+  (sweep-input [_] :retain-ids)
+
   p/GarbageCollectable
   (gc-roots [_]
     ;; Latest snapshot per branch dataset is a GC root

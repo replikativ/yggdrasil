@@ -103,6 +103,7 @@
     ;; even when a native error arrives outside the CPS trampoline.
     (let [failed #(complete {:error %})]
       (try
+        (p/require-retaining-sweep! system)
         ((ca/->cps (p/gc-sweep! system snapshot-ids opts))
          (fn [report] (complete {:report report}))
          failed)
@@ -238,4 +239,6 @@
   ([system] (gc-system! system {}))
   ([system opts]
    (let [opts (t/async-gc-opts "gc/gc-system!" opts)]
-     (async (await (ca/->cps (p/gc-sweep! system nil opts)))))))
+     (async
+      (p/require-retaining-sweep! system)
+      (await (ca/->cps (p/gc-sweep! system nil opts)))))))
