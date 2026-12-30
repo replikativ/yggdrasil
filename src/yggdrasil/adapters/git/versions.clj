@@ -8,7 +8,12 @@
    Use a complete local repository. Exclude concurrent pruning, automatic GC
    and maintenance while versions are in use. Reserve the adapter's private
    refs and worktree directory exclusively for these operations. Reopen with
-   the same :worktrees option to recover after a process exits."
+   the same :worktrees option to recover after a process exits.
+
+   Publication is opt-in with {:publication :exclusive-bare}. It requires a
+   dedicated bare repository whose branches are never checked out, deleted,
+   reset, renamed or retargeted. The host excludes all other ref writers
+   and protects complete history through recovery. See WORLD_ADAPTERS.md."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [yggdrasil.protocols :as p])
@@ -238,8 +243,106 @@
   ["GIT_DIR" "GIT_WORK_TREE" "GIT_INDEX_FILE" "GIT_COMMON_DIR" "GIT_OBJECT_DIRECTORY" "GIT_ALTERNATE_OBJECT_DIRECTORIES" "GIT_NAMESPACE"])
 (defn- environment [name] (System/getenv name))
 
-(defn configure [{:keys [repo-path current-branch]} {:keys [worktrees] :as opts}]
-  (when-let [unknown (seq (keys (dissoc opts :worktrees)))]
+(defn- check-repository! [dir common]
+  (when (.exists (io/file common "objects" "info" "alternates"))
+    (throw (p/unsupported :alternates "Shared object stores can be pruned independently" {})))
+  (let [args ["config" "--get-regexp" "^(extensions\\.partialclone|remote\\..*\\.promisor)$"]
+        result (run dir args)]
+    (case (long (:exit result))
+      1 nil
+      0 (throw (p/unsupported :partial-clone "A partial clone can lack required objects" {}))
+      (check args result)))
+  (when (= "true" (git dir "rev-parse" "--is-shallow-repository"))
+    (throw (p/unsupported :shallow "A shallow clone omits history" {}))))
+
+(defn- exclusive-head!
+  "Check facts observable now. The host must exclude namespace changes,
+   external writers, checkouts and collection continuously through recovery."
+  [{:keys [dir canonical] :as config}]
+  (when-not (= "true" (git dir "rev-parse" "--is-bare-repository"))
+    (throw (p/unsupported :bare "Publication requires a dedicated bare repository" {})))
+  (when (or (.exists (io/file dir "info" "grafts"))
+            (environment "GIT_REPLACE_REF_BASE")
+            (environment "GIT_GRAFT_FILE")
+            (environment "GIT_SHALLOW_FILE")
+            (not (str/blank? (git dir "for-each-ref" "--count=1" "--format=%(refname)" "refs/replace/"))))
+    (throw (p/unsupported :history "Publication requires the original commit graph" {})))
+  (let [entries (locking worktrees-lock (git dir "worktree" "list" "--porcelain" "-z"))]
+    (when (some #(str/starts-with? % "branch ") (str/split entries #"\x00"))
+      (throw (p/unsupported :checkout "Only detached worktrees are allowed" {}))))
+  (or (checkpoint-id config)
+      (throw (p/unsupported :missing-head "The publication branch must already exist" {:branch canonical}))))
+
+(defn- complete-history! [{:keys [dir width]} & tips]
+  (doseq [tip (distinct tips)] (require-commit! dir width tip))
+  ;; An ancestry query can stop at a positive match or prune a side branch.
+  ;; Validate object connectivity separately, including at equality.
+  (apply git dir "-c" "core.commitGraph=false" "rev-list" "--objects" "--quiet" "--missing=error" tips))
+
+(defn- includes? [dir head id]
+  (let [args ["-c" "core.commitGraph=false" "merge-base" "--is-ancestor" id head]
+        result (run dir args)]
+    (case (long (:exit result))
+      0 true
+      1 false
+      (check args result))))
+
+(defn publication-supported? [system]
+  (boolean (when (::p/scope system)
+             (try (= :exclusive-bare (:publication (p/checkpoint-config system)))
+                  (catch clojure.lang.ExceptionInfo _ false)))))
+
+(defn- publication-head! [{:keys [dir publication] :as config}]
+  (when-not (= :exclusive-bare publication)
+    (throw (p/unsupported :conditional-publication "Git publication requires explicit exclusive ownership" {})))
+  (check-repository! dir dir)
+  (exclusive-head! config))
+
+(defn includes-checkpoint? [{:keys [dir] :as config} head id]
+  (publication-head! config)
+  (complete-history! config head id)
+  (includes? dir head id))
+
+(defn- check-protected! [{:keys [dir prefix]} prepared]
+  ;; A private root holds the reviewed result through the decision. The
+  ;; caller must keep that hold until the outcome has been reconciled.
+  (let [refs (git dir "for-each-ref" "--points-at" prepared "--format=%(objectname) %(symref)" prefix)]
+    (when-not (some #(= prepared (str/trim %)) (str/split-lines refs))
+      (throw (p/incomplete :unprotected "Expected a private ref at the prepared commit"
+                           {:prepared prepared})))))
+
+(defn- stale [expected prepared actual]
+  (ex-info "The canonical Git head changed"
+           {:type ::p/stale-head :expected expected :actual actual :prepared prepared}))
+
+(defn publish! [{:keys [dir canonical width] :as config} expected prepared]
+  (let [head (publication-head! config)]
+    (require-commit! dir width expected)
+    (when-not (= expected head)
+      (throw (stale expected prepared head)))
+    (complete-history! config prepared)
+    (when-not (includes? dir prepared expected)
+      (throw (p/incomplete :history "The reviewed commit does not descend from the expected head"
+                           {:expected expected :prepared prepared})))
+    (when-not (= expected prepared)
+      (check-protected! config prepared))
+    ;; The native compare under the ref lock decides, even for a no-op.
+    (let [args ["update-ref" "--no-deref" (str "refs/heads/" canonical) prepared expected]
+          result (run dir args)]
+      (when-not (zero? (:exit result))
+        ;; A different head that excludes this result proves non-installation
+        ;; under the host's monotone history. Otherwise keep the failure
+        ;; uncertain, in particular if the process lost its success reply.
+        (let [now (publication-head! config)]
+          (when-not (= expected now)
+            (complete-history! config now prepared)
+            (when-not (includes? dir now prepared)
+              (throw (stale expected prepared now))))
+          (check args result))))
+    prepared))
+
+(defn configure [{:keys [repo-path current-branch]} {:keys [worktrees publication] :as opts}]
+  (when-let [unknown (seq (keys (dissoc opts :worktrees :publication)))]
     (throw (p/unsupported :options "Unknown Git version options" {:keys unknown})))
   (when-not (or (keyword? current-branch) (string? current-branch))
     (throw (p/unsupported :invalid-ref "Expected a canonical branch" {:branch current-branch})))
@@ -252,13 +355,17 @@
         width (case (git dir "rev-parse" "--show-object-format") "sha1" 40 "sha256" 64)]
     (when-not (git? dir "check-ref-format" (str "refs/heads/" canonical))
       (throw (p/unsupported :invalid-ref "Invalid canonical branch" {:branch canonical})))
-    (when (.exists (io/file common "objects" "info" "alternates"))
-      (throw (p/unsupported :alternates "Shared object stores can be pruned independently" {})))
-    (when (git? dir "config" "--get-regexp" "^(extensions\\.partialclone|remote\\..*\\.promisor)$")
-      (throw (p/unsupported :partial-clone "A partial clone can lack required objects" {})))
-    (when (= "true" (git dir "rev-parse" "--is-shallow-repository"))
-      (throw (p/unsupported :shallow "A shallow clone omits history" {})))
-    {:key [:git common canonical]
-     :canonical canonical :width width :dir dir
-     :prefix (str "refs/yggdrasil/versions/" scope "/")
-     :worktrees (.getCanonicalFile (io/file (or worktrees (io/file common "yggdrasil-worktrees")) scope))}))
+    (check-repository! dir common)
+    (let [config {:key [:git common canonical]
+                  :canonical canonical :width width :dir dir
+                  :prefix (str "refs/yggdrasil/versions/" scope "/")
+                  :worktrees (.getCanonicalFile (io/file (or worktrees (io/file common "yggdrasil-worktrees")) scope))}]
+      (if-not (contains? opts :publication)
+        config
+        (do
+          (when-not (= :exclusive-bare publication)
+            (throw (p/unsupported :options "Expected :exclusive-bare for publication" {})))
+          (when-not (= dir common)
+            (throw (p/unsupported :bare "Open the dedicated bare repository itself" {})))
+          (complete-history! config (exclusive-head! config))
+          (assoc config :publication publication))))))

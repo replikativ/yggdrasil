@@ -55,8 +55,10 @@ expected capability. Close all holders before the callback returns.
 The profile specifies expected results independently of the loaded writer.
 
 The alias selects a matched dependency set and requires all eight fixtures.
-With `:test` alone the older Datahike pin exercises refusal. Only the
-guarded writer supports canonical publication. Restart recovery of approvals
+With `:test` alone the older Datahike pin exercises refusal. The Git
+fixture here is an ordinary checkout and remains private-only. The
+installation oracle separately exercises exclusive bare Git publication.
+Restart recovery of approvals
 remains with the host. Unlisted adapters have no checkpoint admission yet.
 
 ## Git checkpoint scope
@@ -65,8 +67,56 @@ Use a normal checkout for private work at its **committed** branch head.
 A private writer gets a detached worktree. Staged changes, unstaged edits
 and untracked files stay in the caller's checkout. To include them in a
 fork, first prepare and commit the intended tree on a separate branch.
-Git publication through Yggdrasil remains disabled, including on bare
-repositories.
+Publication is disabled by default, including on bare repositories.
+
+### Opt in on a dedicated bare repository
+
+Use this only when the host can guarantee exclusive control of the entire
+repository through recovery. An existing branch must directly name a commit.
+
+```clojure
+(require '[yggdrasil.adapters.git :as git] '[yggdrasil.protocols :as p])
+
+(def repo (git/create "/srv/managed.git" {:initial-branch "main"}))
+(def managed (p/with-checkpoints repo {:publication :exclusive-bare}))
+(p/supports-conditional-publication? managed)  ; true
+```
+
+The Spindel provider accepts the same options on the raw `repo`. The
+ordinary Git adapter retains its usual checkout semantics. Use checkpoint
+operations exclusively on the managed repository.
+
+**Host obligations.** Enforce append-only branch history. All changes to
+the designated branch go through conditional publication. Exclude direct
+ref writes, resets, deletion, name reuse, symbolic changes and branch
+checkouts for the lifetime of the repository, including restart. Restrict
+private writers to their detached worktrees and trusted Git settings.
+Prevent configuration changes, hooks that mutate refs, repository
+replacement, external pruning, GC and maintenance. Reserve private refs
+and worktree paths for this adapter. Preserve every required object.
+The option asserts these obligations. It does not install a lock or
+change Git configuration.
+
+**Provider checks.** Admission, publication and recovery check for a bare
+repository, detached worktrees only, a direct canonical commit, and no
+shallow, partial, alternate, grafted or replacement history. The adapter
+walks the complete candidate history with `rev-list --objects` to check
+object availability, including merge parents. This costs a traversal on
+publication and recovery, outside ordinary private reads and writes. It
+does not verify every stored byte or cover submodule contents.
+
+Use a private root at the reviewed commit and hold it through the decision.
+`(p/publish! managed expected prepared)` requires full commit IDs and a
+descendant of the exact expected head. A no-op at that head is allowed.
+A definite mismatch throws `::p/stale-head`. The host journals approval,
+the two protected IDs and roots before dispatch. Following an uncertain
+outcome, wait until the previous operation cannot still change the ref.
+Reopen the same repository, branch and worktree directory. Inspect
+`(p/includes-checkpoint? managed (p/checkpoint-id managed) prepared)`
+before releasing any holds. Inclusion establishes reachability only.
+No automatic retry or rollback is safe.
+
+### Evidence for the restrictions
 
 The [native probes](../test/yggdrasil/adapters/git_versions_test.clj)
 exercise a disposable bare repository. The adapter opens it, writes in
@@ -76,7 +126,7 @@ object ID under the ref lock. Only one of two competing moves from the
 same base succeeds. A raw update also accepts a rewind. Check ancestry
 separately using immutable commits and treat incomplete history as an error.
 
-Three counterexamples bound any future publication mode.
+Three counterexamples explain why the host restrictions matter.
 
 * An outside writer can recreate a branch at the same ID. The old
   comparison still succeeds.
@@ -86,15 +136,8 @@ Three counterexamples bound any future publication mode.
 * A bare repository permits linked worktrees. Fast-forwarding the checked
   out ref leaves the old index and files under a new HEAD.
 
-A candidate host must exclusively manage the repository, prohibit
-checkouts of the designated branch, prevent resets, reuse and symbolic
-retargeting, and protect all required history through recovery. These
-are lifetime obligations. Inspecting the repository at registration
-cannot enforce them. The host must journal approvals and private roots
-before dispatch. After a lost reply it must wait for quiescence and
-compare the observed head with the protected result, including ancestry.
-A generic Git process failure alone says nothing definite about whether
-the update happened.
+Inspecting the repository at registration cannot enforce any of these
+lifetime obligations.
 
 ## Native adapters
 
@@ -193,3 +236,14 @@ the code. Report that precise partial result across restart and keep the
 unpublished database review available. A writer-side atomic expected-head
 operation is a prerequisite for this test. Datahike's writer barrier is
 sufficient for private completion only.
+
+## Optional Git process-death check
+
+Run `bash integration/spindel-git/run.sh` on the JVM with Git and the
+Clojure CLI. The isolated dependency file uses this checkout and Spindel
+0.3.244. The script creates a disposable bare repository for each case
+and halts its own writer JVM before or just after the canonical ref
+update. A new JVM reads the saved approval, verifies pending or included
+status and the exact head, protects the payload before removing old holds,
+then closes everything. This tests process interruption. Power loss and
+host journal durability need separate qualification.
