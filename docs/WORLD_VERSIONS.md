@@ -100,6 +100,12 @@ at either tip. Reopen the same store and reconcile the recorded names.
 
 The physical sweep reads the whole directory once, including all co-located
 children, and always follows protected history past the normal cutoff.
+After the first successful capture, each sweep follows both the recorded
+anchor and the current commit of that physical head. This protects commits
+made since the last capture, even if collection runs first on restart.
+The sweep refuses a missing anchored head or commit without deleting data.
+Only a successful capture advances the anchor. Other branches keep their
+ordinary history window.
 Handovers may overlap that read. A writer and a physical sweep cannot
 overlap, even when reusing old unmarked nodes. Contention fails with a
 retryable busy error. The canonical anchor persists across releases, so

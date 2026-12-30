@@ -1060,22 +1060,37 @@
              (and (map? root) (address? (:adds root)) (address? (:removals root))))
          (= {:id id :value record} (make-commit root parents)))))
 
-(defn- checkpoint-tips [directory]
+(defn- checkpoint-tips [kv-store directory opts]
   (when-not (or (nil? directory)
                 (and (map? directory)
                      (every? (fn [{:keys [schema roots]}]
                                (and (vector? schema) (map? roots) (every? uuid? (vals roots))))
                              (vals directory))))
     (throw (ex-info "Invalid checkpoint directory" {:type ::invalid-directory})))
-  (into [] (mapcat (comp vals :roots)) (vals directory)))
+  (async
+   ;; Native commits advance the branch head before checkpoint-id refreshes
+   ;; the directory anchor. A sweep (even the first one after restart) must
+   ;; also walk that interval, or its window can prune intermediate payloads.
+   ;; Keep the old anchor too. Only a successful capture may advance it.
+   (loop [cells (seq (for [[cell entry] directory :when (:canonical (:roots entry))] cell))
+          tips (into [] (mapcat (comp vals :roots)) (vals directory))]
+     (if cells
+       (let [cell (first cells)
+             tip (:commit (await (kb/k-get kv-store cell opts)))]
+         (when-not (uuid? tip)
+           (throw (ex-info "Missing canonical checkpoint head"
+                           {:type ::invalid-history :cell cell})))
+         (recur (next cells) (conj tips tip)))
+       tips))))
 
 (defn- checkpoint-mark
   "Read ONE root directory for the entire physical store. The parent walk
    includes tombstones and ignores the normal per-branch history cutoff."
   [kv-store opts]
   (async
-   (let [directory (await (kb/k-get kv-store directory-key opts))]
-     (loop [stack (checkpoint-tips directory) seen #{} roots #{}]
+   (let [directory (await (kb/k-get kv-store directory-key opts))
+         tips (await (checkpoint-tips kv-store directory opts))]
+     (loop [stack tips seen #{} roots #{}]
        (if-let [id (peek stack)]
          (if (contains? seen id)
            (recur (pop stack) seen roots)
