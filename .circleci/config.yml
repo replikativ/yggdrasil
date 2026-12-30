@@ -87,6 +87,8 @@ jobs:
           name: Check the version retention model
           command: cd formal && clojure -M:check
       - run:
+          # The Docker executor cannot mount a Bubblewrap overlay. Run the two
+          # process tests on a host with bwrap --overlay and user namespaces.
           name: Run Git and historical workspace adapter tests
           command: >-
             clojure -M:test
@@ -95,6 +97,7 @@ jobs:
             -n yggdrasil.historical-overlay-test
             -n yggdrasil.adapters.historical-branch-test
             -n yggdrasil.adapters.overlayfs-test
+            -e :bubblewrap
             -n yggdrasil.gc-test
             -n yggdrasil.native-gc-contract-test
             -n yggdrasil.coordinated-gc-test
@@ -115,6 +118,15 @@ jobs:
             -n yggdrasil.adapters.datahike-versions-test
             -n yggdrasil.convergent.versions-test
             -n yggdrasil.convergent.overlay-isolation-test
+
+      - run:
+          name: Check publication against the guarded writer and the formal model
+          command: |
+            clojure -X:deps prep :aliases '[:test :world-versions :guarded-writer :oracle]'
+            clojure -M:test:world-versions:guarded-writer:oracle -d test -d formal/test \
+              -n yggdrasil.checkpoint-oracle-test \
+              -n yggdrasil.adapters.datahike-publication-test \
+              -n yggdrasil.version-contract-test
 
   test-cljs:
     docker:

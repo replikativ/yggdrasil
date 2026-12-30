@@ -107,7 +107,7 @@
     (compliance/test-delete-entry-consistency fix)
     (compliance/test-overwrite-entry fix)))
 
-(deftest bubblewrap-exec-test
+(deftest ^:bubblewrap bubblewrap-exec-test
   (testing "exec! runs commands in sandbox"
     (let [base (temp-dir "ygg-ofs-exec-base-")
           ws (temp-dir "ygg-ofs-exec-ws-")
@@ -125,7 +125,7 @@
           (ofs/destroy! sys)
           (delete-dir-recursive base))))))
 
-(deftest bubblewrap-isolation-test
+(deftest ^:bubblewrap bubblewrap-isolation-test
   (testing "exec! provides network isolation"
     (let [base (temp-dir "ygg-ofs-iso-base-")
           ws (temp-dir "ygg-ofs-iso-ws-")
