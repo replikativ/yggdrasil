@@ -59,6 +59,43 @@ With `:test` alone the older Datahike pin exercises refusal. Only the
 guarded writer supports canonical publication. Restart recovery of approvals
 remains with the host. Unlisted adapters have no checkpoint admission yet.
 
+## Git checkpoint scope
+
+Use a normal checkout for private work at its **committed** branch head.
+A private writer gets a detached worktree. Staged changes, unstaged edits
+and untracked files stay in the caller's checkout. To include them in a
+fork, first prepare and commit the intended tree on a separate branch.
+Git publication through Yggdrasil remains disabled, including on bare
+repositories.
+
+The [native probes](../test/yggdrasil/adapters/git_versions_test.clj)
+exercise a disposable bare repository. The adapter opens it, writes in
+detached worktrees and reopens protected commits after a ref move. A
+native `git update-ref --no-deref <ref> <new> <old>` compares the exact old
+object ID under the ref lock. Only one of two competing moves from the
+same base succeeds. A raw update also accepts a rewind. Check ancestry
+separately using immutable commits and treat incomplete history as an error.
+
+Three counterexamples bound any future publication mode.
+
+* An outside writer can recreate a branch at the same ID. The old
+  comparison still succeeds.
+* On Git 2.53 the update can replace a symbolic branch whose target has
+  the expected ID. The adapter refuses a symbolic head when observed.
+  A prior read cannot prevent a later substitution.
+* A bare repository permits linked worktrees. Fast-forwarding the checked
+  out ref leaves the old index and files under a new HEAD.
+
+A candidate host must exclusively manage the repository, prohibit
+checkouts of the designated branch, prevent resets, reuse and symbolic
+retargeting, and protect all required history through recovery. These
+are lifetime obligations. Inspecting the repository at registration
+cannot enforce them. The host must journal approvals and private roots
+before dispatch. After a lost reply it must wait for quiescence and
+compare the observed head with the protected result, including ancestry.
+A generic Git process failure alone says nothing definite about whether
+the update happened.
+
 ## Native adapters
 
 Paths below are under `src/yggdrasil/adapters/`. Each row needs the shared
