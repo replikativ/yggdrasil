@@ -22,6 +22,10 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ### Exact versions for forkable worlds
 
+- Serialize private branch creation and deletion across Datahike and
+  Geschichte checkpoint handles sharing a physical store in one JVM.
+  This prevents competing forks from exhausting registry retries on
+  Datahike 0.8.2083 while keeping their transactions concurrent.
 - Added `Checkpointable`, `Retainable` and `IsolatedWrites` to
   `yggdrasil.protocols`. Load the ordinary adapter, check
   `supports-isolated-writes?` and call `with-checkpoints` once. Existing

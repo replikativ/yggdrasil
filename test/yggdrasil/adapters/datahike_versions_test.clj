@@ -9,11 +9,13 @@
             [geschichte.query :as query]
             [geschichte.repo :as repo]
             [yggdrasil.adapters.datahike :as dh]
+            [yggdrasil.adapters.datahike.versions :as cp]
             [yggdrasil.adapters.geschichte :as gs]
             [yggdrasil.protocols :as p]
             [yggdrasil.versions :as v])
   (:import [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent.locks ReentrantLock]))
 
 (defn- failure [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
@@ -210,3 +212,101 @@
         (is (= (p/checkpoint-id files) (p/checkpoint-id db)))
         (is (= "uncommitted" (p/with-checkpoint files (p/checkpoint-id db)
                                #(String. ^bytes (repo/read (atom %) "dirty") "UTF-8"))))))))
+
+(defn- queued? [^ReentrantLock lock thread]
+  (let [until (+ (System/nanoTime) 5000000000)]
+    (loop []
+      (cond
+        (.hasQueuedThread lock thread) true
+        (> (System/nanoTime) until) false
+        :else (do (Thread/sleep 1) (recur))))))
+
+(deftest checkpoint-branches-share-one-registry-across-handles
+  (with-db
+    (fn [conn store]
+      (let [base (v/head store)
+            sid (second (v/store-key store))
+            locks (var-get #'cp/registry-locks)]
+        (dv/branch! conn base :other)
+        (binding [connections/*connections* (atom {})]
+          (let [cold (d/connect (assoc (:config @conn) :branch :other))
+                other (p/with-checkpoints (gs/create cold))
+                entered (promise) interrupted (promise) resume (promise)
+                waiting (promise) dropping (promise) pinning (promise)]
+            (try
+              (is (not (identical? (:store @conn) (:store @cold))))
+              (p/retain! other "old" base)
+              ;; Pause a native create, then interrupt a waiting creator.
+              ;; A drop from another canonical branch must still wait for
+              ;; the first native call to return, even on its failure path.
+              (with-redefs [dv/branch! (fn [& _]
+                                         (deliver entered (Thread/currentThread))
+                                         (try
+                                           (deref resume 20000 nil)
+                                           (catch InterruptedException _
+                                             ;; Model a native call which keeps working after cancellation.
+                                             (deliver interrupted true)
+                                             (deref resume 20000 nil)))
+                                         (throw (ex-info "Native failure" {:type ::native})))]
+                (let [issuer (future (failure #(v/retain! store "failed" base)))]
+                  (try
+                    (let [native-thread (deref entered 5000 nil)
+                          lock (first (get @locks sid))
+                          creator (future
+                                    (deliver waiting (Thread/currentThread))
+                                    (try (p/retain! other "new" base)
+                                         (catch InterruptedException _ :interrupted)))
+                          waiting-thread (deref waiting 5000 nil)]
+                      (is (queued? lock waiting-thread))
+                      (.interrupt ^Thread waiting-thread)
+                      (is (= :interrupted (deref creator 5000 ::timeout)))
+                      (.interrupt ^Thread native-thread)
+                      (is (true? (deref interrupted 5000 false)))
+                      (let [dropper (future
+                                      (deliver dropping (Thread/currentThread))
+                                      (p/release! other ["old"]))
+                            host (future
+                                   (deliver pinning (Thread/currentThread))
+                                   (cp/with-branch-registry! cold #(contains? (dv/branches cold) :other)))]
+                        (is (queued? lock (deref dropping 5000 nil)))
+                        (is (queued? lock (deref pinning 5000 nil)))
+                        (is (= :other-store
+                               (deref (future (#'cp/change-branches! (random-uuid) (constantly :other-store)))
+                                      5000 ::timeout)))
+                        (is (= #{"old"} (p/root-names other)))
+                        (deliver resume true)
+                        (is (= ::native (deref issuer 5000 ::timeout)))
+                        (is (nil? (deref dropper 5000 ::timeout)))
+                        (is (true? (deref host 5000 ::timeout)))))
+                    (finally (deliver resume true)))))
+              (is (nil? (get @locks sid)))
+              (is (empty? (p/root-names other)))
+              (is (= #{:db :other} (dv/branches conn)))
+              (finally (d/release cold true)))))
+        (dv/delete-branch! conn :other)))))
+
+(deftest private-writers-run-outside-the-registry-lock
+  (with-db
+    (fn [conn store]
+      (let [base (v/head store)
+            started (promise) resume (promise)
+            first-write (future (v/write! store "one" base
+                                          (fn [writer]
+                                            (deliver started true)
+                                            (deref resume 20000 nil)
+                                            (d/transact writer [{:n 1}]) :first)))]
+        (try
+          (is (true? (deref started 5000 false)))
+          (let [second-write (future (v/write! store "two" base
+                                               (fn [writer] (d/transact writer [{:n 2}]) :second)))]
+            (is (= :second (second (deref second-write 5000 nil))))
+            (is (= base (v/head store)))
+            (deliver resume true)
+            (let [[first-id result] (deref first-write 5000 nil)
+                  [second-id] (deref second-write 5000 nil)]
+              (is (= :first result))
+              (is (= #{1} (v/view store first-id numbers)))
+              (is (= #{2} (v/view store second-id numbers)))))
+          (finally (deliver resume true)))
+        (v/release! store ["one" "two"])
+        (is (= #{:db} (dv/branches conn)))))))

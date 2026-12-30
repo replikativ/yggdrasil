@@ -125,6 +125,7 @@ jobs:
             clojure -X:deps prep :aliases '[:test :world-versions :guarded-writer :oracle]'
             clojure -M:test:world-versions:guarded-writer:oracle -d test -d formal/test \
               -n yggdrasil.checkpoint-oracle-test \
+              -n yggdrasil.adapters.datahike-versions-test \
               -n yggdrasil.adapters.datahike-publication-test \
               -n yggdrasil.version-contract-test
 
