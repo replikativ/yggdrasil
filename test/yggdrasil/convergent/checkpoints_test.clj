@@ -65,6 +65,68 @@
            (p/checkpoint-key (scope (o/orset "alias" {:kv-store kv})))))
     (is (= ::p/unsupported (error #(scope (two/twopset "other" {:kv-store kv})))))))
 
+(deftest collection-before-canonical-refresh
+  ;; A is the last checkpoint. Native writes advance the same cell to B
+  ;; and C. A crash can leave the first sweep ahead of the next capture.
+  (doseq [[open put drop read-value]
+          [[g/gset g/conj (fn [s _] s) g/elements]
+           [two/twopset two/conj two/disj two/elements]
+           [o/orset o/conj o/disj o/elements]
+           [m/ormap #(m/assoc %1 %2 :value) m/dissoc m/keys]]]
+    (let [cfg (file-cfg)
+          reopen #(open "canonical" {:store-config cfg})
+          ;; A surviving member keeps B's adds distinct from C's tombstones.
+          a (p/commit! (-> (reopen) (put :always) (put :a)))
+          anchor (p/checkpoint-id (scope a))
+          b (p/commit! (-> a (drop :a) (put :b)))
+          c (p/commit! (-> b (drop :b) (put :c)))
+          expected (mapv read-value [a b c])]
+      (Thread/sleep 5)
+      (is (set? (collect (reopen))))
+      (let [r (scope (reopen))]
+        (is (= (:commit c) (p/checkpoint-id r)))
+        (is (= expected
+               (mapv #(p/with-checkpoint r % read-value) [anchor (:commit b) (:commit c)])))))))
+
+(deftest only-registered-heads-keep-history-in-a-shared-store
+  (let [parent (composite/composite
+                [(fn [kv opts] (g/gset "protected" {:kv-store kv :cell-ns "p"} opts))
+                 (fn [kv opts] (g/gset "ordinary" {:kv-store kv :cell-ns "o"} opts))]
+                {:store-config (file-cfg)})
+        s (composite/get-subsystem parent "protected")
+        t (composite/get-subsystem parent "ordinary")
+        registered (scope s)
+        _ (p/checkpoint-id registered)
+        advance (fn [system x]
+                  (let [b (p/commit! (g/conj system x))]
+                    (p/commit! (g/conj b :later))
+                    (:commit b)))
+        kept (advance s :kept)
+        ;; Use disjoint, single-leaf roots. A larger tree may share B as a subtree.
+        expired (advance t :other)
+        address #(parse-uuid (:root (d/read-commit (:kv-store s) %)))]
+    (Thread/sleep 5)
+    (is (map? (collect parent)))
+    (is (some? (kb/k-get (:kv-store s) (address kept) {:sync? true})))
+    (is (nil? (kb/k-get (:kv-store s) (address expired) {:sync? true})))
+    (is (= #{:kept} (p/with-checkpoint registered kept g/elements)))))
+
+(deftest missing-canonical-head-prevents-collection
+  (let [s (scope (g/gset "missing-head"))
+        kv (:kv-store s)
+        anchor (p/checkpoint-id s)
+        cell (d/head-key (:config s) :main)
+        head (kb/k-get kv cell {:sync? true})
+        orphan (random-uuid)]
+    (kb/k-assoc kv orphan :orphan {:sync? true})
+    (kb/k-dissoc kv cell {:sync? true})
+    (Thread/sleep 5)
+    (is (= ::d/invalid-history (error #(collect s))))
+    (is (= :orphan (kb/k-get kv orphan {:sync? true})))
+    (kb/k-assoc kv cell head {:sync? true})
+    (is (= anchor (p/checkpoint-id s)))
+    (is (contains? (collect s) orphan))))
+
 (deftest cold-file-history
   (let [cfg (file-cfg)
         open #(m/ormap "files" {:store-config cfg})
