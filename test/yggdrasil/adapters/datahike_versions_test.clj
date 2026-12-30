@@ -26,7 +26,7 @@
       (d/create-database cfg)
       (let [conn (d/connect cfg)]
         (try
-          (if (ns-resolve 'datahike.versioning 'fast-forward!)
+          (if (ns-resolve 'datahike.api 'fast-forward!)
             (f conn (v/for-system (dh/create conn)))
             (is (= ::v/unsupported (failure #(v/for-system (dh/create conn))))
                 "Datahike releases without the writer barrier must refuse"))

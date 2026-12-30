@@ -37,7 +37,7 @@ All notable changes to yggdrasil are documented here. The format is based on
   **Do not run an older collector on a store with checkpoints.**
 - Added `ConditionalPublication` for configuration-specific, atomic canonical
   fast-forward. Datahike and physical Geschichte require a revision-fenced
-  writer with `compare-and-fast-forward!`. The default dependency and the
+  writer with `datahike.api/compare-and-fast-forward!`. The default dependency and the
   released 0.8.2080 writer do not enable this capability.
 - Historical reads and branches now check Git object identity, round-trip
   Datahike commit IDs and refuse missing Btrfs or OverlayFS bases.

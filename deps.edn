@@ -49,7 +49,8 @@
 
   :guarded-writer
   {:jvm-opts ["-Dyggdrasil.test.guarded-writer=true"]
-   :override-deps {org.replikativ/datahike {:local/root "../datahike-world-versions"}}}
+   :override-deps {org.replikativ/datahike {:git/url "https://github.com/replikativ/datahike.git"
+                                             :git/sha "2035d00e0e9b18c10077511394074ac09caf22df"}}}
 
   :oracle {:extra-paths ["formal/test"]
            :extra-deps {org.replikativ/yggdrasil-formal {:local/root "formal"}}

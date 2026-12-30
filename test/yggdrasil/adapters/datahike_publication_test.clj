@@ -18,7 +18,7 @@
            (finally (d/release conn true)
                     (d/delete-database config))))))
 
-(def ^:private guard (ns-resolve 'datahike.versioning 'compare-and-fast-forward!))
+(def ^:private guard (ns-resolve 'datahike.api 'compare-and-fast-forward!))
 
 (deftest publication-needs-a-configured-fenced-writer
   (with-db

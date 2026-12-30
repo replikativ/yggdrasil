@@ -84,7 +84,7 @@
   (testing "Git" (with-git exercise))
   (testing "persistent values" (with-memory exercise))
   (when (or (Boolean/getBoolean "yggdrasil.test.world-versions")
-            (ns-resolve 'datahike.versioning 'fast-forward!))
+            (ns-resolve 'datahike.api 'fast-forward!))
     (testing "Datahike" (with-db false exercise))
     (testing "Geschichte workspace" (with-db true exercise))))
 

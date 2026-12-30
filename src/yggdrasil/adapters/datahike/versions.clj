@@ -10,7 +10,7 @@
   (:import [java.nio.charset StandardCharsets]
            [java.util Base64]))
 
-(def supported? (boolean (ns-resolve 'datahike.versioning 'fast-forward!)))
+(def supported? (boolean (ns-resolve 'datahike.api 'fast-forward!)))
 
 (def ^:private prefix "yggdrasil.versions.")
 
@@ -175,7 +175,7 @@
 (defn configure [{:keys [conn]} opts]
   (let [db @conn
         {:keys [store branch writer commit-graph?]} (:config db)
-        forward! (ns-resolve 'datahike.versioning 'fast-forward!)]
+        forward! (ns-resolve 'datahike.api 'fast-forward!)]
     (when (seq opts)
       (throw (p/unsupported :options "Unknown Datahike version options" {:keys (keys opts)})))
     (when (false? commit-graph?)
@@ -189,6 +189,6 @@
     {:key [:datahike (ds/canonical-store-id (:store db) store) branch]
      :conn conn :scope (root-scope branch) :forward! forward!
      :compare-and-forward!
-     (when-let [guard (ns-resolve 'datahike.versioning 'compare-and-fast-forward!)]
+     (when-let [guard (ns-resolve 'datahike.api 'compare-and-fast-forward!)]
        (when-let [domain (ns-resolve 'konserve.core 'conditional-write-domain)]
          (when (domain (:store db)) guard)))}))

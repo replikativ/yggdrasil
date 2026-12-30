@@ -207,7 +207,7 @@ alone does not establish any level.
   or compare an incarnation as well. Guard visible checkout repair separately.
 * Use `supports-conditional-publication?` on the configured system. The
   JVM Datahike and physical Geschichte path requires a revision-fenced
-  writer with `compare-and-fast-forward!`. Ordinary fast-forward support
+  writer with `datahike.api/compare-and-fast-forward!`. Ordinary fast-forward support
   alone is insufficient. Success returns the prepared ID. A definite
   comparison failure reports `::p/stale-head`. Do not infer failure to
   publish from transport errors, cancellation or an unknown outcome.

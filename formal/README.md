@@ -91,7 +91,8 @@ The durable directory test moves a CRDT root after the actual mark and
 before Konserve sweeps. It also observes reclamation after the final
 release. To exercise `install-held` and `installable` on a real Datahike
 writer, add `:guarded-writer` after `:world-versions` in the command above.
-That alias requires a prepared sibling checkout of `datahike-world-versions`.
+Prepare the pinned Datahike revision first with
+`clojure -X:deps prep :aliases '[:test :world-versions :guarded-writer :oracle]'`.
 The test maps the actual commit UUIDs to 0, 1 and 2 and checks both the
 acknowledgment and the visible database after each decision. It includes
 an intervening ancestor and a stale request already at its desired result.

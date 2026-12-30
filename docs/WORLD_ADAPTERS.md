@@ -19,7 +19,7 @@ The table below this one keeps the baseline observations and remaining tests.
 | GSet, TwoPSet, ORSet, ORMap | JVM. Immutable DAG commits, reader values and private writer atoms. Tested on memory and local file stores with shared and standalone collection. | `{:exclusive? true}` and committed canonical head. See [storage and behavior restrictions](WORLD_VERSIONS.md#local-durable-checkpoint-contract). Canonical history is retained permanently. |
 | ConflictFreeSystem | JVM and CLJS. Persistent values with synchronous callbacks. Shared JVM laws exercise an LWW register | Explicit `{:ephemeral true}`. Each opening creates an independent fixed base and process-local history. Use immutable payloads and pure joins. No restart recovery. |
 
-The local `:guarded-writer` alias adds conditional publication to configured
+The `:guarded-writer` alias for [Datahike #1345](https://github.com/replikativ/datahike/pull/1345) adds conditional publication to configured
 Datahike and physical Geschichte systems with revision fencing. Released
 0.8.2080 supports private completion only. Run the publication oracle
 with `clojure -M:test:world-versions:guarded-writer:oracle -d test -d formal/test -n yggdrasil.checkpoint-oracle-test -n yggdrasil.adapters.datahike-publication-test`.
