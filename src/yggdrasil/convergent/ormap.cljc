@@ -6,11 +6,10 @@
 
    FLATTENED LAYOUT: the nested `{k {uid v}}` of the in-memory `ormap` is flattened
    into a grow-only PSS set of `[hk uid k v]` ENTRIES, where `hk = (hasch/uuid k)`.
-   Entries are ordered by the DEFAULT `compare` over the 4-vector — which orders by
-   `hk` first (so a key's entries are CONTIGUOUS ⇒ range-sliceable), then by `uid`
-   (a globally-unique uuid). Because uid is unique, two DISTINCT entries never tie on
-   `[hk uid]`, so `compare` never reaches the `k`/`v` positions — hence ANY key and
-   value type is storable (the comparator never compares them). A read for key `k`
+   Distinct entries follow ordinary vector order by hk and globally unique
+   uid, so each key occupies a contiguous slice. A join or diff can compare
+   the SAME entry decoded twice. Recognize equal vectors before ordering,
+   since their keys and values need not be comparable. A read for key `k`
    slices `[hk MIN-UUID]…[hk MAX-UUID]` — O(log n + matches) nodes, then filters
    stored-`k = k` (hash-collision safety) and diffs the removals slice by uid.
 
@@ -317,6 +316,7 @@
                 :or {comparator compare}}
    {:keys [sync?] :or {sync? true}}]
   (let [open-opts   {:sync? sync?}
+        comparator (if (identical? comparator compare) d/compare-ormap-entries comparator)
         merge-fn-id (when (keyword? merge-fn) merge-fn)
         mfn         (if (keyword? merge-fn) (fr/resolve-fn merge-fn) merge-fn)]
     (async+sync sync?
@@ -356,10 +356,10 @@
                      :removals (d/root-node-blob removals)
                      :dirty dirty :branch branch :commit commit :config config})
       reconstruct (fn [blob storage opts]
-                    (->ORMap (:id blob) (:kv-store storage) (:store-config blob) storage compare
+                    (->ORMap (:id blob) (:kv-store storage) (:store-config blob) storage d/compare-ormap-entries
                              (wrap (fr/resolve-fn (:merge-fn-id (:config blob))))   ; nil id → plain
-                             (d/restore-fused compare (:adds blob) storage opts)
-                             (d/restore-fused compare (:removals blob) storage opts)
+                             (d/restore-fused d/compare-ormap-entries (:adds blob) storage opts)
+                             (d/restore-fused d/compare-ormap-entries (:removals blob) storage opts)
                              (or (:dirty blob) false) (:branch blob) (:commit blob) (:config blob)))]
   (yf/register-system! :ormap ORMap project reconstruct)
   (yf/register-system! :merging-ormap ORMap project reconstruct))
