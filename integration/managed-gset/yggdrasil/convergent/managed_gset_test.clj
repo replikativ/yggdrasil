@@ -1,5 +1,6 @@
 (ns yggdrasil.convergent.managed-gset-test
   (:require [clojure.core.async :as ca]
+            [clojure.main :as main]
             [clojure.java.io :as io]
             [clojure.set :as set]
             [clojure.test :refer [deftest is testing]]
@@ -14,7 +15,8 @@
             [yggdrasil.protocols :as p]
             [yggdrasil.storage :as storage])
   (:import [java.nio.file Files FileAlreadyExistsException NoSuchFileException]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent RejectedExecutionException]))
 
 (def opts {:sync? true})
 
@@ -402,3 +404,41 @@
              (when (#{1 8 32} (inc n))
                (is (= [(+ 2 n) (inc n)] publish retain release))))
            (recur (inc n) next-id)))))))
+
+(deftest rejected-sweep-dispatch-cannot-outlive-exclusion
+  ;; Rewriting the same value reuses its commit and payload keys. Either
+  ;; delayed delete could make an acknowledged publication unreadable.
+  (trial
+   (fn [s]
+     (let [base (p/checkpoint-id s)
+           old (add! s "old" base :same)
+           _ (p/release! s ["old"])
+           _ (Thread/sleep 10)
+           first-started (promise)
+           first-done (promise)
+           resume (promise)
+           dispatches (atom 0)
+           delete k/dissoc]
+       (with-redefs [k/dissoc
+                     (fn [store key opts]
+                       (if (= 1 (swap! dispatches inc))
+                         (ca/thread
+                           (deliver first-started key)
+                           @resume
+                           (let [result (ca/<!! (delete store key opts))]
+                             (deliver first-done true)
+                             result))
+                         (throw (RejectedExecutionException. "second dispatch rejected"))))]
+         (let [sweep (future (try (mg/collect! s) (catch Throwable e (main/root-cause e))))]
+           (try
+             (is (uuid? (deref first-started 5000 nil)))
+             (is (= ::running (deref sweep 150 ::running)))
+             (is (= 1 @dispatches))
+             (is (= ::file/busy (attempt #(p/checkpoint-id s))))
+             (finally (deliver resume true)))
+           (is (instance? RejectedExecutionException (deref sweep 5000 nil)))
+           (is (realized? first-done))
+           (is (= true (deref first-done 5000 false)))))
+       (let [replacement (add! s "new" base :same)]
+         (is (= old replacement (p/publish! s base replacement)))
+         (is (= #{:same} (p/as-of s replacement))))))))

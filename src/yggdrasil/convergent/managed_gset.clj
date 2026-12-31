@@ -303,9 +303,11 @@
                   live (live-keys store (roots owner))
                   done (CompletableFuture.)]
               (file/recover! backend)
-              ;; An interrupted caller must keep the exclusion lock until
-              ;; all dispatched deletes finish. join preserves interruption.
-              (ca/take! (kgc/sweep! store live cutoff 256 {:concurrency 4})
+              ;; Konserve 0.9.428 dispatches a group before draining it.
+              ;; If a later dispatch throws synchronously, earlier deletes
+              ;; could outlive the sweep and erase reused keys. Dispatch
+              ;; only one at a time and join even if the caller is interrupted.
+              (ca/take! (kgc/sweep! store live cutoff 256 {:concurrency 1})
                         #(.complete done %))
               (let [deleted (.join done)]
                 (when (instance? Throwable deleted) (throw deleted))

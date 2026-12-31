@@ -161,7 +161,10 @@ owner. Never reuse an interrupted creation or restore a backup under the
 same identity.
 
 Use `(managed/collect! s)` for exclusive collection. Close and sweep refuse
-while callbacks run. Reopen, collection and each directory mutation verify
+while callbacks run. On Konserve 0.9.428 collection serializes deletes and
+waits for completion under exclusion, including on interruption or dispatch
+failure. A failed sweep can have reclaimed some unreachable keys. Retry it
+under the same owner. Reopen, collection and each directory mutation verify
 the retained commits and reachable payload keys, including intermediate
 history. Checks assume immutable bytes and deduplicate shared keys within
 each traversal. No prior scan vouches for a later mutation. A directory
