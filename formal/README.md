@@ -85,7 +85,7 @@ general laws. The same `clojure -M:check` command tests all 256 combinations
 of the eight conditions against the executable definitions.
 
 For a separate [Spindel replay](../integration/spindel-gset/src/landing.clj)
-run `clojure -Srepro -M:landing` in `integration/spindel-gset`. It moves
+use JDK 21 or later and run `clojure -Srepro -M:landing` in `integration/spindel-gset`. It moves
 each side in turn, compares the model with the actual decision and entry
 IDs, then prepares against the moved target and lands both changes.
 It checks both managed GSet payloads after closing review holders and

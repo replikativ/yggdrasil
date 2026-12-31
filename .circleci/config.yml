@@ -87,9 +87,6 @@ jobs:
           name: Check the version retention model
           command: cd formal && clojure -M:check
       - run:
-          name: Replay private two-store landing against Spindel
-          command: cd integration/spindel-gset && clojure -Srepro -M:landing
-      - run:
           # The Docker executor cannot mount a Bubblewrap overlay. Run the two
           # process tests on a host with bwrap --overlay and user namespaces.
           name: Run Git and historical workspace adapter tests
@@ -164,3 +161,7 @@ jobs:
             clojure -J-Xmx2g -J-XX:MaxMetaspaceSize=640m -M:shadow -m shadow.cljs.devtools.cli compile test
             node target/node-tests.js
           no_output_timeout: 15m
+      # The Spindel JVM host needs virtual threads. Use this JDK 21 image.
+      - run:
+          name: Replay private two-store landing against Spindel
+          command: cd integration/spindel-gset && clojure -Srepro -M:landing
