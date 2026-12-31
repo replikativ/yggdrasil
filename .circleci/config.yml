@@ -136,10 +136,11 @@ jobs:
               -n yggdrasil.version-contract-test
 
       - run:
-          name: Check dedicated GSet publication on the optional Konserve profile
+          name: Check dedicated set publication on the optional Konserve profile
           command: >-
             clojure -M:test:world-versions:oracle:managed-gset
             -d integration/managed-gset -n yggdrasil.convergent.managed-gset-test
+            -n yggdrasil.convergent.managed-twopset-test
 
   test-cljs:
     docker:

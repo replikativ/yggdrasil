@@ -96,3 +96,18 @@ Prepare the pinned Datahike revision first with
 The test maps the actual commit UUIDs to 0, 1 and 2 and checks both the
 acknowledgment and the visible database after each decision. It includes
 an intervening ancestor and a stale request already at its desired result.
+
+## Permanent removal in a managed TwoPSet
+
+The [single-element model](src/yggdrasil/twopset.clj) records addition and
+removal independently. The visible value requires an addition and no
+removal. Joining a reviewed change takes the union of each field, including
+a tombstone for an element never seen in the additions. `removal-wins`
+proves persistence through one join. `reviewed-removal-persists` composes
+that law with the existing installation guard. It assumes a valid monotone
+candidate and an atomic comparison.
+
+The [managed TwoPSet tests](../integration/managed-gset/yggdrasil/convergent/managed_twopset_test.clj)
+compare both stored fields and visible membership for all 16 combinations
+of two one-element states. They also exercise accepted and stale decisions
+on the native store. See the [test command](../docs/WORLD_ADAPTERS.md#managed-set-checks).

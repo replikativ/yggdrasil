@@ -7,9 +7,10 @@
             [konserve.core :as k]
             [konserve.gc :as kgc]
             [yggdrasil.compliance :as compliance]
-            [yggdrasil.convergent.managed-gset.file :as file]
+            [yggdrasil.convergent.managed.file :as file]
             [yggdrasil.installation :as model]
             [yggdrasil.convergent.managed-gset :as mg]
+            [yggdrasil.convergent.managed :as managed]
             [yggdrasil.convergent.durable :as d]
             [yggdrasil.convergent.gset :as g]
             [yggdrasil.protocols :as p]
@@ -46,7 +47,7 @@
        (is (= a (p/checkpoint-id h)))
        (is (= b (p/publish! h a b)))
        (is (= ::p/stale-head (attempt #(p/publish! h a c))))
-       (is (= ::mg/diverged (attempt #(p/publish! h b sibling))))
+       (is (= ::managed/diverged (attempt #(p/publish! h b sibling))))
        (is (= b (p/checkpoint-id h)))
        (is (= c (p/publish! h b c)))
        (is (p/includes-checkpoint? h c b))
@@ -87,7 +88,7 @@
        (.close h)
        (is (= ::file/closed (attempt #(p/publish! h a b))))
        (is (= ::file/closed (attempt #(add! h "stale" a :late))))
-       (is (= ::mg/invalid-authority (attempt #(mg/reopen! path (random-uuid)))))
+       (is (= ::managed/invalid-authority (attempt #(mg/reopen! path (random-uuid)))))
        (let [r (configure (mg/reopen! path epoch))]
          (try
            (is (= (p/checkpoint-key h) (p/checkpoint-key r)))
@@ -144,8 +145,8 @@
    (fn [h]
      (let [a (p/checkpoint-id h)
            b (add! h "b" a :one)
-           put @#'mg/store-authority!]
-       (with-redefs-fn {#'mg/store-authority!
+           put @#'managed/store-authority!]
+       (with-redefs-fn {#'managed/store-authority!
                         (fn [kv rev dir]
                           (k/assoc kv d/directory-key
                                    (assoc-in (k/get kv d/directory-key nil opts)
@@ -243,11 +244,11 @@
              stamp #(k/get store d/directory-key nil (assoc opts :with-revision? true))
              before (stamp)]
          (k/dissoc store marker opts)
-         (is (= ::mg/invalid-layout (attempt #(p/publish! h a b))))
-         (is (= ::mg/invalid-layout (attempt #(mg/collect! h))))
+         (is (= ::managed/invalid-layout (attempt #(p/publish! h a b))))
+         (is (= ::managed/invalid-layout (attempt #(mg/collect! h))))
          (is (= before (stamp)))
          (.close h)
-         (is (= ::mg/invalid-layout (attempt #(configure (mg/reopen! path epoch))))))))))
+         (is (= ::managed/invalid-layout (attempt #(configure (mg/reopen! path epoch))))))))))
 
 (deftest changed-authority-is-never-overwritten
   (doseq [phase [:before :during :missing]]
@@ -256,7 +257,7 @@
        (fn [{:keys [store] :as h}]
          (let [slot d/directory-key
                id (p/checkpoint-id h)
-               put @#'mg/store-authority!
+               put @#'managed/store-authority!
                keypath [(:cell h) :schema 1]
                new-epoch (random-uuid)
                read-dir #(k/get store slot nil opts)
@@ -265,19 +266,19 @@
            (when (= phase :before) (intervene))
            (when (= phase :missing) (k/dissoc store slot opts))
            (let [result (with-redefs-fn
-                          {#'mg/store-authority!
+                          {#'managed/store-authority!
                            (fn [kv rev dir]
                              (swap! writes inc)
                              (when (= phase :during) (intervene))
                              (put kv rev dir))}
                           #(attempt (fn [] (p/retain! h "late" id))))]
-             (is (= (if (= phase :during) :konserve/revision-mismatch ::mg/invalid-authority)
+             (is (= (if (= phase :during) :konserve/revision-mismatch ::managed/invalid-authority)
                     result))
              (is (= (if (= phase :during) 1 0) @writes))
              (if (= phase :missing)
                (is (nil? (read-dir)))
                (is (= new-epoch (get-in (read-dir) keypath))))
-             (is (= ::mg/invalid-authority (attempt #(p/checkpoint-id h)))))))))))
+             (is (= ::managed/invalid-authority (attempt #(p/checkpoint-id h)))))))))))
 
 (deftest private-world-contract
   (trial
@@ -323,7 +324,7 @@
        (is (= ::p/incomplete
               (attempt #(p/write-at! s "bad" b
                                      (fn [w] (swap! w assoc :root empty-root :dirty? true))))))
-       (is (= ::mg/busy
+       (is (= ::managed/busy
               (attempt #(p/write-at! s "active" b (fn [_] (p/release! s ["active"]))))))
        (is (= #{"b" "bad" "active"} (p/root-names s)))
        (is (= a (p/checkpoint-id s)))
@@ -338,11 +339,11 @@
            payload (set/union (tree h b) (tree h c))
            commits (atom [])
            visited (atom 0)
-           read-commit @#'mg/read-commit!
+           read-commit @#'managed/read-commit!
            edges d/follow-addresses]
        (doseq [n (range 6)] (p/retain! h (str "hold" n) c))
        (with-redefs-fn
-         {#'mg/read-commit! (fn [store id] (swap! commits conj id) (read-commit store id))
+         {#'managed/read-commit! (fn [store id] (swap! commits conj id) (read-commit store id))
           #'d/follow-addresses (fn [node] (swap! visited inc) (edges node))}
          #(is (= c (p/publish! h a c))))
        (is (= {a 1 b 1 c 1} (frequencies @commits)))
@@ -371,7 +372,7 @@
      (let [staging (io/file path "data" (str "00000000-0000-5000-8000-000000000000.ksv." (random-uuid) ".new"))]
        (.close s)
        (spit staging "interrupted")
-       (is (= ::mg/invalid-authority (attempt #(mg/reopen! path (random-uuid)))))
+       (is (= ::managed/invalid-authority (attempt #(mg/reopen! path (random-uuid)))))
        (is (.exists staging))
        (with-open [owner (mg/reopen! path epoch)]
          (is (not (.exists staging)))
@@ -380,10 +381,10 @@
 (defn- verification-reads [op]
   (let [commits (atom 0)
         nodes (atom 0)
-        read-commit @#'mg/read-commit!
+        read-commit @#'managed/read-commit!
         edges d/follow-addresses]
     (with-redefs-fn
-      {#'mg/read-commit! (fn [store id] (swap! commits inc) (read-commit store id))
+      {#'managed/read-commit! (fn [store id] (swap! commits inc) (read-commit store id))
        #'d/follow-addresses (fn [node] (swap! nodes inc) (edges node))}
       (fn [] (let [result (op)] [result [@commits @nodes]])))))
 
