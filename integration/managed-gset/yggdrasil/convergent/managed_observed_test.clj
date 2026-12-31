@@ -167,3 +167,17 @@
               (p/as-of s remaining) (p/with-checkpoint s remaining read)))
        (is (= remaining (p/publish! s base remaining)))
        (is (= {key-data #{value-data}} (p/as-of s a)))))))
+
+(deftest warmed-versions-still-check-tombstones-and-tags
+  (trial
+   (fn [{:keys [add remove other retag]} s _ _]
+     (let [a (p/checkpoint-id s)
+           b (edit s "retired" a #(remove (add %)))
+           c (edit s "peer" a other)
+           entry #(first (first (p/with-checkpoint s % physical)))
+           forged (retag (entry c) (entry b))]
+       (is (= ::p/incomplete
+              (attempt #(edit s "reuse" b (fn [v] (c/-apply-delta v {:adds #{forged}}))))))
+       (is (= ::p/incomplete
+              (attempt #(edit s "forged" b (fn [v] (c/-apply-delta v {:removals #{forged}}))))))
+       (is (= a (p/checkpoint-id s)))))))

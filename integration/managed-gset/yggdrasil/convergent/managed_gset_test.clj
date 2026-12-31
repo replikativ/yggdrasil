@@ -330,10 +330,11 @@
        (is (= a (p/checkpoint-id s)))
        (is (= #{:one} (p/with-checkpoint s b g/elements)))))))
 
-(deftest shared-history-is-walked-once-per-publication
+(deftest full-scan-visits-shared-history-once-per-publication
   (trial
-   (fn [h]
-     (let [a (p/checkpoint-id h)
+   (fn [owner]
+     (let [h (p/with-checkpoints owner {:exclusive? true :verification :full})
+           a (p/checkpoint-id h)
            b (many! h "b" a (range 550))
            c (add! h "c" b 550)
            payload (set/union (tree h b) (tree h c))
@@ -388,11 +389,12 @@
        #'d/follow-addresses (fn [node] (swap! nodes inc) (edges node))}
       (fn [] (let [result (op)] [result [@commits @nodes]])))))
 
-(deftest validation-cost-for-single-leaf-versions
+(deftest full-scan-cost-for-single-leaf-versions
   ;; Count graph verification separately from metadata, writer I/O and GC.
   (trial
-   (fn [s]
-     (loop [n 0 tip (p/checkpoint-id s)]
+   (fn [owner]
+     (loop [s (p/with-checkpoints owner {:exclusive? true :verification :full})
+            n 0 tip (p/checkpoint-id s)]
        (when (< n 33)
          (let [[next-id write] (verification-reads #(add! s (str "next" n) tip n))]
            (when (#{1 8 32} n)
@@ -404,7 +406,7 @@
                  release (counted #(p/release! s [name (str "next" n)]))]
              (when (#{1 8 32} (inc n))
                (is (= [(+ 2 n) (inc n)] publish retain release))))
-           (recur (inc n) next-id)))))))
+           (recur s (inc n) next-id)))))))
 
 (deftest rejected-sweep-dispatch-cannot-outlive-exclusion
   ;; Rewriting the same value reuses its commit and payload keys. Either
@@ -443,3 +445,111 @@
        (let [replacement (add! s "new" base :same)]
          (is (= old replacement (p/publish! s base replacement)))
          (is (= #{:same} (p/as-of s replacement))))))))
+
+(deftest shared-prefix-and-aliases
+  (trial
+   (fn [s]
+     (let [a (p/checkpoint-id s)
+           b (add! s "b" a 1)
+           c (add! s "c" b 2)
+           d (add! s "d" b 3)]
+       (p/retain! s "alias" c)
+       (p/release! s ["b" "c"])
+       (is (= {a 2 b 2 c 1 d 1} (:refs @(:verified s))))
+       (p/release! s ["alias" "alias"])
+       (is (= {a 2 b 1 d 1} (:refs @(:verified s))))
+       (is (= ::p/version-gone (attempt #(p/retain! s "rescue" c))))
+       (p/retain! s "review" b)
+       (p/release! s ["d"])
+       (is (= #{1} (p/as-of s b)))
+       (p/release! s ["review"])
+       (is (= {a 1} (:refs @(:verified s))))
+       (is (= ::p/version-gone (attempt #(p/retain! s "lost" b))))
+       (mg/collect! s)
+       (is (not (k/exists? (:store s) b opts)))
+       (is (= b (add! s "again" a 1)))
+       (is (= #{1} (p/as-of s b)))))))
+
+(deftest lost-directory-reply-requires-a-new-scan
+  (trial
+   (fn [s]
+     (let [a (p/checkpoint-id s)
+           b (add! s "b" a 1)
+           put @#'managed/store-authority!]
+       (with-redefs-fn
+         {#'managed/store-authority!
+          (fn [& args] (apply put args) (throw (ex-info "lost reply" {:type ::lost})))}
+         #(is (= ::lost (attempt (fn [] (p/publish! s a b))))))
+       (is (nil? (:revision @(:verified s))))
+       (is (= b (p/checkpoint-id s)))
+       (is (= [2 1] (second (verification-reads #(p/release! s ["b"])))))
+       (is (= [0 0] (second (verification-reads #(p/retain! s "new" b)))))))))
+
+(deftest different-directory-revision-discards-prior-claims
+  (trial
+   (fn [{:keys [store] :as s}]
+     (let [a (p/checkpoint-id s)
+           b (add! s "b" a 1)
+           key d/directory-key]
+       ;; Simulate an intervening revision, even without a hook for the directory.
+       (k/assoc store key (update-in (k/get store key nil opts) [(:cell s) :roots] dissoc "b") opts)
+       (is (= ::p/version-gone (attempt #(p/retain! s "rescue" b))))
+       (is (= [1 0] (second (verification-reads #(p/retain! s "anchor" a)))))
+       (is (= {a 2} (:refs @(:verified s))))))))
+
+(deftest recheck-after-sweep-failure
+  (trial
+   (fn [s]
+     (let [a (p/checkpoint-id s)
+           b (add! s "b" a 1)]
+       (with-redefs [kgc/sweep! (fn [& _] (throw (ex-info "sweep" {:type ::failed})))]
+         (is (= ::failed (attempt #(mg/collect! s)))))
+       (is (nil? (:revision @(:verified s))))
+       (is (= [2 1] (second (verification-reads #(p/retain! s "alias" b)))))
+       (is (= [0 0] (second (verification-reads #(p/release! s ["alias"])))))))))
+
+(deftest retained-large-trees-share-verification
+  (trial
+   (fn [s]
+     (let [base (p/checkpoint-id s)
+           tip (many! s "bulk" base (range 10000))
+           size (count (tree s tip))
+           [next-id [records nodes]] (verification-reads #(add! s "next" tip 10000))]
+       (is (= 1 records))
+       (is (< 0 nodes (quot size 2)))
+       (is (= [0 0] (second (verification-reads #(p/publish! s base next-id)))))
+       (is (= 10001 (count (p/as-of s next-id))))))))
+
+(deftest failed-observation-invalidates-evidence
+  (trial
+   (fn [s]
+     (let [a (p/checkpoint-id s)
+           b (add! s "b" a 1)
+           address (root s b)
+           read* k/get]
+       ;; A disappearing key can be observed without a write hook firing.
+       (with-redefs [k/get (fn [kv key & args]
+                             (when-not (= key address) (apply read* kv key args)))]
+         (is (= ::p/version-gone (attempt #(p/includes-checkpoint? s b a))))
+         (is (= ::p/version-gone (attempt #(p/release! s ["b"])))))
+       (is (= #{"b"} (p/root-names s)))
+       (is (= [2 1] (second (verification-reads #(p/release! s ["b"])))))))))
+
+(deftest invalidation-during-cold-rebuild-wins
+  (trial
+   (fn [s]
+     (let [a (p/checkpoint-id s)
+           put @#'managed/store-authority!]
+       (mg/collect! s)
+       ;; The next transition starts with an invalid index. A second
+       ;; invalidation after CAS must prevent installing its draft.
+       (with-redefs-fn
+         {#'managed/store-authority!
+          (fn [& args]
+            (let [revision (apply put args)]
+              (#'managed/invalidate! (:verified s))
+              revision))}
+         #(p/retain! s "first" a))
+       (is (= #{"first"} (p/root-names s)))
+       (is (nil? (:revision @(:verified s))))
+       (is (= [1 0] (second (verification-reads #(p/retain! s "again" a)))))))))

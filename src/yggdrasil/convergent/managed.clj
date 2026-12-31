@@ -9,6 +9,7 @@
             [yggdrasil.convergent.checkpoints :as cp]
             [yggdrasil.convergent.durable :as d]
             [yggdrasil.convergent.managed.file :as file]
+            [yggdrasil.convergent.managed.reachability :as reach]
             [yggdrasil.protocols :as p])
   (:import [java.io Closeable]
            [java.util.concurrent CompletableFuture]
@@ -39,7 +40,7 @@
     [dir rev]))
 
 (defn- store-authority! [store rev dir]
-  (k/assoc store d/directory-key dir (assoc opts :expected-revision rev)))
+  (second (k/assoc store d/directory-key dir (assoc opts :expected-revision rev :with-revision? true))))
 
 (defn- read-commit! [{:keys [store fields]} id]
   (let [{:keys [parents root] :as rec} (when (uuid? id) (d/read-commit store id))]
@@ -54,8 +55,7 @@
 
 ;; The runtime's reachability walker tolerates absent leaves. Share its
 ;; structural and HashRef edge discovery, rejecting a missing value at any
-;; depth. Reuse marks within this operation only, never across a reopen or
-;; a subsequent mutation.
+;; depth. Reuse verified objects only within an exclusive lease.
 (defn- tree! [store id root seen]
   (let [address (when root (parse-uuid root))]
     (loop [todo (if address [address] []) checked seen]
@@ -73,19 +73,19 @@
     (tree! store id root seen)
     (reduce (fn [marks field] (tree! store id (get root field) marks)) seen fields)))
 
-(defn- walk!
-  ([owner ids] (walk! owner ids {:parents {} :payload #{}}))
-  ([owner ids {:keys [parents payload]}]
-   (when-not (every? uuid? ids) (reject! ::invalid-id))
-   (loop [todo (vec ids) links parents checked payload]
-     (if-let [id (peek todo)]
-       (if (contains? links id)
-         (recur (pop todo) links checked)
-         (let [commit (read-commit! owner id)
-               parent (first (:parents commit))]
-           (recur (cond-> (pop todo) parent (conj parent))
-                  (assoc links id parent) (payload! owner id (:root commit) checked))))
-       {:parents links :payload checked}))))
+;; Always read a fresh closure for recovery evidence and for deletion.
+;; In particular, verified payload keys can outlive their last hold.
+(defn- walk! [owner ids]
+  (when-not (every? uuid? ids) (reject! ::invalid-id))
+  (loop [todo (vec ids) links {} checked #{}]
+    (if-let [id (peek todo)]
+      (if (contains? links id)
+        (recur (pop todo) links checked)
+        (let [commit (read-commit! owner id)
+              parent (first (:parents commit))]
+          (recur (cond-> (pop todo) parent (conj parent))
+                 (assoc links id parent) (payload! owner id (:root commit) checked))))
+      {:parents links :payload checked})))
 
 (defn- live-keys [owner roots]
   (let [{:keys [parents payload]} (walk! owner (vals roots))]
@@ -101,15 +101,24 @@
     (store-authority! store k/absent
                       {marker layout cell {:schema schema :roots {:canonical (:id c)}}})))
 
+;; Use a fresh sentinel even if already invalid. A second invalidation
+;; during a cold rebuild must defeat its compare-and-set just like the first.
+(defn- invalidate! [verified]
+  (reset! verified {::invalid (Object.)}))
+
 ;; Callbacks on sibling private writers can overlap. The exclusive lock
 ;; prevents close or sweep in the middle of any operation, including a
 ;; callback. Only directory changes serialize on the active writers atom.
-(defn- access [{:keys [^ReentrantReadWriteLock lifecycle backend]} mode f]
+(defn- access [{:keys [^ReentrantReadWriteLock lifecycle backend verified]} mode f]
   (let [lock (if (= :shared mode) (.readLock lifecycle) (.writeLock lifecycle))]
     (when-not (.tryLock lock) (reject! ::file/busy))
     (try
       (when-not (= :close mode) (file/check! backend))
       (f)
+      (catch Throwable t
+        ;; Even a failed read can be evidence of an incomplete store.
+        (invalidate! verified)
+        (throw t))
       (finally (.unlock lock)))))
 
 (defn- roots [owner]
@@ -157,20 +166,48 @@
               (protected! owner tips id)
               (descends? (:parents (walk! owner [tip id])) tip id)))))
 
-;; Verify all existing claims before dropping anything, and any new history
-;; before the revision-guarded write. Only internal transitions run here.
-(defn- change! [{:keys [store active] :as owner} reserve transition]
-  (locking active
-    (let [[dir rev] (authority owner)
-          roots (get-in dir [cell :roots])]
-      (when (and reserve (contains? roots reserve))
-        (throw (ex-info "Private root already exists" {:type ::p/root-exists :root reserve})))
-      (let [checked (walk! owner (vals roots))
-            next-roots (transition roots (:parents checked))]
-        (when-not (= roots next-roots)
-          (walk! owner (vals next-roots) checked)
-          (store-authority! store rev (assoc-in dir [cell :roots] next-roots))))))
-  nil)
+(defn- discover [owner state id]
+  (let [{:keys [parents root]} (read-commit! owner id)]
+    [(first parents) (update state :payload #(payload! owner id root %))]))
+
+(defn- refresh [owner roots]
+  (reach/move reach/empty-index {} roots (partial discover owner)))
+
+(defn- invalidate-on-write! [store verified]
+  ;; The owner writes immutable content and one revision-fenced directory.
+  ;; Konserve hooks also see deletions through this handle. Never rely on a
+  ;; hook to detect filesystem tampering or edits via another process.
+  (k/add-write-hook! store ::verification
+                     (fn [{:keys [key meta api-op]}]
+                       (when-not (and (= :assoc api-op)
+                                      (or (= d/directory-key key) (:immutable? meta)))
+                         (invalidate! verified)))))
+
+(defn- change!
+  ([owner reserve transition] (change! owner reserve transition nil))
+  ([{:keys [store active verified] :as owner} reserve transition tag-index]
+   (locking active
+     (let [[dir rev] (authority owner)
+           roots (get-in dir [cell :roots])]
+       (when (and reserve (contains? roots reserve))
+         (throw (ex-info "Private root already exists" {:type ::p/root-exists :root reserve})))
+       (let [prior @verified
+             reuse? (and (= :incremental (:verification (p/checkpoint-config owner)))
+                         (= rev (:revision prior)))
+             checked (if reuse? prior (refresh owner roots))
+             next-roots (transition roots (:parents checked))]
+         (when-not (= roots next-roots)
+           (let [draft (cond-> (reach/move checked roots next-roots (partial discover owner))
+                         tag-index (update :tags merge tag-index))]
+             ;; On a lost reply the old index must never authorize the next
+             ;; transition. A concurrent invalidation must also win over us.
+             (try
+               (let [revision (store-authority! store rev (assoc-in dir [cell :roots] next-roots))]
+                 (compare-and-set! verified prior (assoc draft :revision revision)))
+               (catch Throwable t
+                 (invalidate! verified)
+                 (throw t))))))))
+   nil))
 
 (defn- reserve! [owner slot id]
   (p/check-root! slot)
@@ -186,29 +223,40 @@
                (when (some @active slots) (reject! ::busy))
                (reduce dissoc roots slots)))))
 
-(defn- preserves-state? [fields original value]
-  ;; PSS skips unchanged subtrees. Compare each growing field independently,
-  ;; including tombstones that may have no effect on today's live elements.
-  (or (identical? original value)
-      (and (= (type original) (type value))
-           (every? (fn [field]
-                     (let [a (field original) b (field value)]
-                       (and (= (type a) (type b))
-                            (empty? (:removed (pss/diff a b))))))
-                   fields))))
+(defn- additions! [original value field]
+  (let [a (field original) b (field value)]
+    (when (and (= (type original) (type value)) (= (type a) (type b)))
+      (let [{:keys [added removed]} (pss/diff a b)]
+        (when (empty? removed) added)))))
 
-(defn- validate-observed! [tag-of {:keys [adds removals]}]
-  ;; A tag identifies one immutable addition, including after removal.
-  ;; Reject malformed deltas or an incomplete, out-of-order removal.
-  (let [by-tag (reduce (fn [seen entry]
-                         (let [tag (tag-of entry)]
-                           (when (or (nil? tag) (contains? seen tag))
-                             (throw (p/incomplete :tag "Invalid or reused addition tag" {})))
-                           (assoc seen tag entry)))
-                       {} adds)]
+(defn- observed! [tag-of seen adds removals all-adds]
+  ;; Keep only tags, never user values, per verified version. Check exact
+  ;; tombstone payloads against the new PSS, including same-edit additions.
+  (let [known (reduce (fn [tags entry]
+                        (let [tag (tag-of entry)]
+                          (when (or (nil? tag) (contains? tags tag))
+                            (throw (p/incomplete :tag "Invalid or reused addition tag" {})))
+                          (conj tags tag)))
+                      seen adds)]
     (doseq [entry removals]
-      (when-not (and (vector? entry) (= entry (get by-tag (tag-of entry))))
-        (throw (p/incomplete :unobserved "A tombstone requires its original addition" {}))))))
+      (when-not (and (vector? entry) (contains? known (tag-of entry))
+                     (= entry (first (pss/slice all-adds entry entry))))
+        (throw (p/incomplete :unobserved "A tombstone requires its original addition" {}))))
+    known))
+
+(defn- validate-edit! [{:keys [fields tag-of verified]} base original value]
+  (when-not (identical? original value)
+    (let [delta (into {} (map (fn [field]
+                                [field (or (additions! original value field)
+                                           (throw (p/incomplete :non-monotone
+                                                                "Preserve all additions and tombstones" {})))])
+                              fields))]
+      (when tag-of
+        ;; The base may be cold after recovery. Seed it once, so forks from
+        ;; the same base also share the persistent tag set.
+        (let [seen (or (get-in @verified [:tags base])
+                       (observed! tag-of #{} (:adds original) (:removals original) (:adds original)))]
+          [seen (observed! tag-of seen (:adds delta) (:removals delta) (:adds value))])))))
 
 (defn- write! [{:keys [active] :as owner} slot base f]
   (locking active
@@ -220,18 +268,15 @@
       (fn [original]
         (let [writer (atom original)
               result (f writer)
-              value @writer]
-          (when-not (preserves-state? (:fields owner) original value)
-            (throw (p/incomplete :non-monotone "Preserve all additions and tombstones" {})))
-          (when-let [tag-of (:tag-of owner)]
-            (when-not (identical? original value)
-              (validate-observed! tag-of value)))
-          (let [id (cp/capture! original value)]
-            (change! owner nil
-                     (fn [roots _]
-                       (when-not (= base (get roots slot)) (reject! ::lost-hold))
-                       (assoc roots slot id)))
-            [id result]))))
+              value @writer
+              [before after] (validate-edit! owner base original value)
+              id (cp/capture! original value)]
+          (change! owner nil
+                   (fn [roots _]
+                     (when-not (= base (get roots slot)) (reject! ::lost-hold))
+                     (assoc roots slot id))
+                   (when after (assoc {base before} id after)))
+          [id result])))
     (catch clojure.lang.ExceptionInfo e
       (if (= ::p/root-exists (:type (ex-data e)))
         (throw (ex-info "Write callback failed" {:type ::callback-failed} e))
@@ -253,7 +298,8 @@
 
 (defrecord ManagedSet [path epoch backend store schema key system lifecycle active]
   Closeable
-  (close [this] (access this :close #(file/close! backend)))
+  (close [this] (access this :close #(do (invalidate! (:verified this))
+                                         (file/close! backend))))
 
   p/SystemIdentity
   (system-id [_] (str epoch))
@@ -272,10 +318,12 @@
 
   p/Checkpointable
   (-checkpoint-config [this options]
-    (when-not (= {:exclusive? true} options)
-      (throw (p/unsupported :scope "Require exclusive managed store ownership" {})))
-    (access this :shared #(do (authority this) key)))
-  (checkpoint-key [this] (p/checkpoint-config this))
+    (let [mode (:verification options :incremental)]
+      (when-not (and (= {:exclusive? true} (dissoc options :verification))
+                     (#{:incremental :full} mode))
+        (throw (p/unsupported :scope "Require exclusive managed store ownership" {})))
+      (access this :shared #(do (authority this) {:key key :verification mode}))))
+  (checkpoint-key [this] (:key (p/checkpoint-config this)))
   (checkpoint-id [this] (head (scoped this)))
   (with-checkpoint [this id f] (view (scoped this) id f))
 
@@ -308,10 +356,12 @@
                          {:path path :epoch epoch :key [layout path epoch]
                           :store kv-store :backend backend
                           :schema (cond-> [layout epoch path directory] behavior (conj behavior))
-                          :system (d/isolate template) :cell cell :active (atom #{})
+                          :system (d/isolate template) :cell cell :active (atom #{}) :verified (atom nil)
                           :lifecycle (ReentrantReadWriteLock.)}))]
        (when create? (initialize! owner))
-       (walk! owner (vals (roots owner)))
+       (invalidate-on-write! kv-store (:verified owner))
+       (let [[dir rev] (authority owner)]
+         (reset! (:verified owner) (assoc (refresh owner (get-in dir [cell :roots])) :revision rev)))
        (file/recover! backend)
        owner))))
 
@@ -320,6 +370,7 @@
   [{:keys [store backend] :as owner}]
   (access (scoped owner) :sweep
           (fn []
+            (invalidate! (:verified owner))
             (let [cutoff (ku/now)
                   live (live-keys owner (roots owner))
                   done (CompletableFuture.)]
