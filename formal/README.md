@@ -68,6 +68,31 @@ the result is complete and independently protected.
 These results assume one atomic comparison and installation. They neither
 supply backend atomicity nor verify a complete multi-store implementation.
 
+## Landing a pair in a private world
+
+The [pair model](src/yggdrasil/private_landing.clj) assumes two distinct
+existing registrations and one atomic comparison and replacement in a
+derived world. Each entry has its own expected incarnation, completion
+flag, destination hold and payload presence. Acceptance requires all four
+conditions on both entries. Refusal leaves both current IDs intact. Two
+valid handovers with destination holds imply presence, so completed
+results on exact bases install together.
+
+For example, a reviewer approves `[0 1] → [3 4]`. Someone moves only the
+second entry to 2. The first change alone would pass, but the shared
+decision preserves `[0 2]`. The kernel checks this schedule and the three
+general laws. The same `clojure -M:check` command tests all 256 combinations
+of the eight conditions against the executable definitions.
+
+For a separate [Spindel replay](../integration/spindel-gset/src/landing.clj)
+use JDK 21 or later and run `clojure -Srepro -M:landing` in `integration/spindel-gset`. It moves
+each side in turn, compares the model with the actual decision and entry
+IDs, then prepares against the moved target and lands both changes.
+It checks both managed GSet payloads after closing review holders and
+collecting. The replay assumes successful holds in the model. Spindel
+can reject a stale pair before acquiring them. This bounded check does
+not prove the runtime or atomic publication to external stores.
+
 ## Replay against the implementation
 
 From the repository root, run the executable definitions with the adapters.
