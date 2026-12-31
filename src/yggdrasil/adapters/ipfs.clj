@@ -214,6 +214,24 @@
         (assoc-in [:branches branch :last-resolved-at] (System/currentTimeMillis))
         (assoc-in [:branches branch :ipns-name] ipns-name))))
 
+(defn- raw-block-cids
+  "Kubo reports repo GC removals using the raw codec, even for DAG-JSON
+   commits. Ask Kubo for the equivalent CIDv1 of each candidate before GC.
+   Keep the original snapshot IDs for the report."
+  [targets]
+  (when (seq targets)
+    (let [cids (vec targets)]
+      ;; One CID per line on stdin avoids both argv limits and option parsing.
+      (when-not (every? #(and (string? %) (re-matches #"\S+" %)) cids)
+        (throw (ex-info "Expected single CID candidates" {:type ::invalid-gc-candidate})))
+      (let [result (ipfs "cid" "format" "-v=1" "--mc=raw" "-b=base32"
+                         :in (str (str/join "\n" cids) "\n"))
+            raw (str/split-lines (:out result))]
+        (when-not (and (= (count cids) (count raw))
+                       (every? #(re-matches #"bafk[a-z2-7]+" %) raw))
+          (throw (ex-info "Incomplete Kubo CID conversion" {:type ::invalid-gc-output})))
+        (zipmap cids raw)))))
+
 ;; ============================================================
 ;; System Record
 ;; ============================================================
@@ -518,9 +536,12 @@
                     (t/check-native-gc-roots! (cond-> [cid] (seq root) (conj root)) pinned)
                     (recur (concat parents (next pending)) (conj seen cid))))))))
         ;; Pins belong to the repository and may have other owners.
-        (let [removed (into #{} (keep #(second (re-matches #"removed (.+)" %)))
+        (let [aliases (raw-block-cids targets)
+              removed (into #{} (keep #(second (re-matches #"removed (\S+)" %)))
                             (str/split-lines (:out (ipfs "repo" "gc"))))]
-          {:deleted-snapshot-ids (set (filter removed targets))}))))
+          {:deleted-snapshot-ids
+           (into #{} (filter #(or (contains? removed %)
+                                  (contains? removed (get aliases %)))) targets)}))))
 
   p/Watchable
   (watch! [this callback] (p/watch! this callback nil))

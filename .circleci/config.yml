@@ -101,6 +101,7 @@ jobs:
             -e :bubblewrap
             -n yggdrasil.gc-test
             -n yggdrasil.native-gc-contract-test
+            -n yggdrasil.ipfs-report-test
             -n yggdrasil.coordinated-gc-test
             -n yggdrasil.adapters.datahike-cleanup-test
             -n yggdrasil.adapters.overlay-parent-lifetime-test
