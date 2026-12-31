@@ -161,34 +161,70 @@ owner. Never reuse an interrupted creation or restore a backup under the
 same identity.
 
 Use `(managed/collect! s)` for exclusive collection. Close and sweep refuse
-while callbacks run. On Konserve 0.9.428 collection serializes deletes and
-waits for completion under exclusion, including on interruption or dispatch
-failure. A failed sweep can have reclaimed some unreachable keys. Retry it
-under the same owner. Reopen, collection and each directory mutation verify
-the retained commits and reachable payload keys, including intermediate
-history. Checks assume immutable bytes and deduplicate shared keys within
-each traversal. No prior scan vouches for a later mutation. A directory
-rewrite scales with the number of holds. Verification time and temporary
-space scale with retained history and distinct payload nodes. Batch
-additions and releases. Use this mode for bounded histories on a local
-filesystem with file locks, atomic replacement and directory sync. Process
-termination tests do not establish power-loss behavior.
+while callbacks run. The owner serializes deletes and waits for completion
+under exclusion, including on interruption or dispatch failure. A failed
+sweep can have reclaimed some unreachable keys. Retry it under the same
+owner. Process termination tests do not establish power-loss behavior.
 
-The managed test counts graph verification reads on a linear chain of
-single-leaf versions. Each commit has a distinct payload. The empty base
-adds one commit record. A private write reserves its name and then captures
-a new commit, verifying once per transition. PSS diff skips shared subtrees
-when checking that the writer preserved prior elements.
+#### Verification during an exclusive lease
 
-| Existing nonempty commits | One retain, release or publish | One new private write |
-|---|---|---|
-| 1 | 2 commits and 1 node | 5 commits and 3 nodes |
-| 8 | 9 commits and 8 nodes | 19 commits and 17 nodes |
-| 32 | 33 commits and 32 nodes | 67 commits and 65 nodes |
+**Upgrade from 0.5.77.** The four managed stores now default to
+`:verification :incremental` with `{:exclusive? true}`. The durable layout
+and checkpoint identity are unchanged. This mode relies on immutable objects
+remaining present and unchanged between scans while the owner holds the lease.
+An unnoticed external deletion or media fault can escape detection during
+a directory change. If detecting missing objects on every transition is
+required, keep the previous policy on every handle, including after reopen.
 
-These counts exclude directory and guard access, materialization, the
-writer callback and GC. Shared history, including multiple holds on the
-same tip, contributes each key once per verification.
+```clojure
+(p/with-checkpoints owner {:exclusive? true :verification :full})
+```
+
+Both policies check the physical lease, layout, authority and directory
+revision. Both walk the complete protected graph on opening, including
+recovery. Collection always computes a fresh mark from the durable roots.
+An inclusion query independently checks the histories being compared.
+A read validates the requested payload. Neither mode permits external
+writers, pruning or mutation of immutable objects.
+
+The incremental owner records incoming counts for a single-parent history.
+Each name contributes one reference, including aliases and the canonical
+head. Each distinct live child contributes one reference to its parent.
+Acquire a first reference by reading the commit and following its parent
+until a known commit or the base. Drop a last reference by forgetting the
+commit and releasing its parent reference. Acquire before dropping so a
+move to a child preserves the common history. An unreachable commit cannot
+be retained, even while its bytes are still waiting for collection.
+
+Verification of new payloads stops at previously verified immutable keys.
+A payload mark never confers ownership. A draft becomes reusable only after
+a successful conditional directory write, under the revision returned by
+that write. Changed revisions, failed operations, sweep attempts and close
+discard or bypass prior evidence. Konserve notifications invalidate evidence
+on deletions and unexpected mutable writes through this handle. They cannot
+detect changes made behind the owner's back.
+
+| Operation | Incremental work with a current index |
+|---|---|
+| Retain an existing protected version | Look up the version and increment its count |
+| Release names | Decrement counts and unlink the newly unreachable prefix |
+| Edit a version | Verify new commits and previously unseen payload nodes, including referenced values |
+| Publish | Follow parent links back to the exact expected head, then change the canonical reference |
+| Reopen, collect, or rebuild after invalidation | Traverse the retained graph and verify reachable payloads |
+
+All directory operations also read and validate the directory. Rewriting
+it scales with the number of names. The index keeps one entry per protected
+commit, observed tag sets where applicable and verified object addresses
+until invalidation or collection. The canonical head still retains its
+entire ancestry. Budget memory for this history. Periodically collect
+discarded private work. The first mutation after a sweep rebuilds the index.
+
+The [scale tests](../integration/managed-gset/yggdrasil/convergent/managed_scale_test.clj)
+compare storage calls across successive equal windows of edits, count tag
+checks, and verify contents after reopen. For a larger run, pass
+`-J-Dyggdrasil.scale=1024` before `-M` in the managed test command.
+Full verification still visits each reachable commit and payload once per
+directory change, even with several aliases of a single tip.
 
 ### Managed TwoPSet publication
 
@@ -228,10 +264,14 @@ Preserve both physical sets. Reconstructing from visible values loses tags.
 
 Use synchronous native additions and observed removals. Each new candidate
 must have well-formed unique tags and retain every tombstoned addition.
-Partial deltas awaiting out-of-order additions cannot be installed. Validation
-indexes the candidate's additions by tag and checks its removals before
-capture. It takes linear time and space in the number of retained entries,
-in addition to the common verification cost.
+Partial deltas awaiting out-of-order additions cannot be installed. The first
+edit of a cold version checks its additions and removals and builds a
+persistent set of tags. Subsequent edits use the persistent sorted set
+difference to reject shrinking fields, check new tags and verify each new
+tombstone against the exact entry in the candidate additions. Sibling
+edits share the base tag set. The index retains tags without holding
+application values. The native operation itself, such as finding observed
+tags for a removal, can still require scanning the set.
 
 ### Retention and lifecycle
 

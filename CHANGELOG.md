@@ -5,6 +5,18 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ## [Unreleased] (0.5.x)
 
+### Managed checkpoint verification
+
+- Managed GSet, TwoPSet, ORSet and ORMap now reuse verified history within
+  an exclusive owner and a matching directory revision. ORSet and ORMap
+  also share a persistent tag index between edits. Reopening, collection
+  and recovery observations still scan the required graph.
+- **Change of default.** Stable, immutable storage is required throughout
+  the lease. To recheck all protected bytes for presence at each directory
+  transition as in 0.5.77, configure
+  `{:exclusive? true :verification :full}`. See the [verification contract](docs/WORLD_VERSIONS.md#verification-during-an-exclusive-lease).
+  No on-disk migration is required.
+
 ### Upgrade notes for durable CRDTs
 
 - GSet, TwoPSet, ORSet, ORMap and merging ORMap now validate explicit

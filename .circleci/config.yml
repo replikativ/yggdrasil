@@ -142,6 +142,8 @@ jobs:
             -d integration/managed-gset -n yggdrasil.convergent.managed-gset-test
             -n yggdrasil.convergent.managed-twopset-test
             -n yggdrasil.convergent.managed-observed-test
+            -n yggdrasil.convergent.reachability-test
+            -n yggdrasil.convergent.managed-scale-test
 
   test-cljs:
     docker:

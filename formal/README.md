@@ -122,3 +122,23 @@ replay the cases with real ORSet and plain ORMap histories, including
 equal map keys and values that carry different UUIDs. The model assumes
 fresh unique tags. It addresses membership and leaves storage failure and
 serialization to the adapter tests.
+
+## Incremental reachability in a single-parent history
+
+[Reachability](src/yggdrasil/reachability.clj) models one node and its
+outgoing edge to the parent. Its incoming count is the number of directory
+slots pointing to it plus the number of distinct live children. A child
+contributes exactly one edge while its count is positive. The other
+incoming edges to the parent are arbitrary. The acquire and release laws
+prove that propagating only at zero crossings gives the same parent count
+as recomputing from the live child. Installing the new edge before dropping
+the prior name prevents a false zero during a handover. Two further laws
+require the same revision and uninvalidated evidence before reuse.
+
+The [implementation test](../integration/managed-gset/yggdrasil/convergent/reachability_test.clj)
+executes the definitions on overlapping name and child counts. It also
+compares the full incremental maps with an independent recomputation after
+2,000 generated changes and checks propagation along 20,000 parent edges.
+The proofs are local laws. Acyclic immutable single-parent histories, stable
+storage under an exclusive lease and a revision-fenced directory are
+premises. The JVM tests cover recovery and storage faults separately.
