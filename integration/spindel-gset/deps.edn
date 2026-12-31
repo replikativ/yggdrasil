@@ -4,4 +4,9 @@
  :aliases {:probe {:override-deps {org.replikativ/konserve {:mvn/version "0.9.428"}
                                    org.replikativ/partial-cps {:mvn/version "0.1.82"}}
                    :jvm-opts ["-Xmx600m" "-XX:ActiveProcessorCount=2"]
-                   :main-opts ["-m" "recovery"]}}}
+                   :main-opts ["-m" "recovery"]}
+           :landing {:extra-deps {org.replikativ/yggdrasil-formal {:local/root "../../formal"}}
+                     :override-deps {org.replikativ/konserve {:mvn/version "0.9.428"}
+                                     org.replikativ/partial-cps {:mvn/version "0.1.82"}}
+                     :jvm-opts ["-Xss16m" "-Xmx1024m" "-XX:ActiveProcessorCount=2"]
+                     :main-opts ["-m" "landing"]}}}

@@ -1,5 +1,7 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
         org.replikativ/ansatz {:mvn/version "0.2.686"}}
- :aliases {:check {:jvm-opts ["-Xmx768m" "-Xss16m"]
-                   :main-opts ["-e" "(require 'yggdrasil.handover 'yggdrasil.installation 'yggdrasil.twopset 'yggdrasil.observed 'yggdrasil.reachability)"]}}}
+ :aliases {:check {:extra-paths ["test"]
+                   :jvm-opts ["-Xmx768m" "-Xss16m"]
+                   :main-opts ["-e" "(require 'yggdrasil.handover 'yggdrasil.installation 'yggdrasil.twopset 'yggdrasil.observed 'yggdrasil.reachability 'yggdrasil.private-landing-test)"
+                               "-e" "(when-not (clojure.test/successful? (clojure.test/run-tests 'yggdrasil.private-landing-test)) (System/exit 1))"]}}}
