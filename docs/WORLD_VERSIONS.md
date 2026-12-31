@@ -190,6 +190,49 @@ These counts exclude directory and guard access, materialization, the
 writer callback and GC. Shared history, including multiple holds on the
 same tip, contributes each key once per verification.
 
+### Managed TwoPSet publication
+
+`yggdrasil.convergent.managed-twopset` offers the same `create!`, `reopen!`
+and `collect!` operations under the managed GSet ownership and recovery
+contract. Choose the type at creation. Its durable format and checkpoint
+key are distinct, including for empty stores. Neither factory converts an
+existing store. Ordinary TwoPSet remains available for private checkpoints.
+
+Every commit after the empty base binds both additions and permanent removals, even
+when the live value is empty. Both physical sets can only grow. Removing
+an absent element records a tombstone. Later or concurrent additions
+cannot restore it. Observe the live difference with
+`yggdrasil.convergent.twopset/elements`. When preparing a reviewed union,
+join the two physical halves with `yggdrasil.convergent/-join` inside a
+private write based on the target. Copying just the visible elements loses
+tombstones. The new commit descends from the target. Publication checks
+the exact expected target commit. A retained sibling stays independent.
+
+### Managed observed-remove stores
+
+`yggdrasil.convergent.managed-orset` and
+`yggdrasil.convergent.managed-ormap` use the same creation, lease,
+checkpoint, publication and collection contract as the managed sets.
+Each has its own format and fixed behavior recorded at enrollment.
+Use ORSet's default fresh UUID tags and mutually comparable elements.
+Use plain multi-value ORMap with its native key hashes and UUID strings.
+Keys and values must round-trip through Konserve with stable equality.
+Custom tag functions, comparators and merging folds remain outside this scope.
+
+A removal tombstones the tags observed at that point. A fresh concurrent
+tag survives the union, even for the same element or key. Repeated ORMap
+associations accumulate live values. Remove observed values first if an
+edit should replace them. Prepare on the reviewed target with
+`yggdrasil.convergent/-join` of full same-store values inside the callback.
+Preserve both physical sets. Reconstructing from visible values loses tags.
+
+Use synchronous native additions and observed removals. Each new candidate
+must have well-formed unique tags and retain every tombstoned addition.
+Partial deltas awaiting out-of-order additions cannot be installed. Validation
+indexes the candidate's additions by tag and checks its removals before
+capture. It takes linear time and space in the number of retained entries,
+in addition to the common verification cost.
+
 ### Retention and lifecycle
 
 Durable checkpoint admission requires a protected manifest for the payload

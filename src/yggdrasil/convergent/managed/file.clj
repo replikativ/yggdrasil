@@ -1,4 +1,4 @@
-(ns ^:no-doc yggdrasil.convergent.managed-gset.file
+(ns ^:no-doc yggdrasil.convergent.managed.file
   "Local file admission and exclusive recovery for a dedicated Konserve store."
   (:require [clojure.java.io :as io]
             [konserve.core :as k]
@@ -50,7 +50,7 @@
                  (not (Files/isSymbolicLink (.toPath (io/file path)))))
     (reject! ::invalid-location))
   (let [cleaner (or (requiring-resolve 'konserve.filestore/cleanup-staging!)
-                    (throw (p/unsupported :konserve "Managed GSet requires Konserve 0.9.428" {})))
+                    (throw (p/unsupported :konserve "Managed stores require Konserve 0.9.428" {})))
         root (.toPath (.getCanonicalFile (io/file path)))
         path (str root)
         data (.resolve root "data")

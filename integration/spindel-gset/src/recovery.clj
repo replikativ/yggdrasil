@@ -6,14 +6,37 @@
             [org.replikativ.spindel.stores :as stores]
             [org.replikativ.spindel.stores.yggdrasil :as y]
             [yggdrasil.convergent.managed-gset :as mg]
+            [yggdrasil.convergent.managed-ormap :as mm]
+            [yggdrasil.convergent.managed-orset :as ms]
+            [yggdrasil.convergent.ormap :as m]
+            [yggdrasil.convergent.orset :as o]
+            [yggdrasil.convergent.managed :as managed]
+            [yggdrasil.convergent.managed-twopset :as mt]
+            [yggdrasil.convergent.twopset :as t]
             [yggdrasil.protocols :as p]
             [yggdrasil.convergent.gset :as g]))
 
 (defn- close! [world]
   (assert (= :deleted (:status (stores/await-closed (stores/close! world) 20000)))))
 
-(defn- read-doc [v] (g/elements v))
-(defn- commit-doc! [w] (swap! w g/conj "approved") :ok)
+(defn- read-doc [v]
+  (case (p/system-type v)
+    :gset (g/elements v)
+    :2p-set (t/elements v)
+    :orset (o/elements v)
+    :ormap (into #{} (map :status) (m/get v {:id :record}))))
+
+(defn- commit-doc! [w]
+  (case (p/system-type @w)
+    :gset (swap! w g/conj "approved")
+    :2p-set (swap! w #(-> % (t/disj "retired") (t/conj "retired") (t/conj "approved")))
+    :orset (swap! w #(-> % (o/conj "approved") (o/disj "approved") (o/conj "approved")))
+    :ormap (swap! w #(-> %
+                         (m/assoc {:id :record} {:status "approved"})
+                         (m/dissoc {:id :record})
+                         (m/assoc {:id :record} {:status "approved"}))))
+  :ok)
+
 (defn- publish-and-halt! [root journal moment]
   (let [author (stores/fork! root)
         _ (assert (= :ok (sp/value (sp/with-world author (task (stores/write :records commit-doc!)))
@@ -22,7 +45,7 @@
         _ (assert (= :retained status))
         _ (close! author)
         plan (stores/publication-plan changes [:records])
-        runner #'mg/store-authority!
+        runner #'managed/store-authority!
         actual @runner]
     (spit journal (pr-str plan))
     ;; Stop only this disposable process at the exact publication CAS.
@@ -50,25 +73,36 @@
     ;; This fixture owns the whole namespace. The old JVM has exited and
     ;; recovery acquired new holds before any old one is removed.
     (stores/remove-session! store (:session plan))
-    (mg/collect! (p/with-checkpoints owner {:exclusive? true}))
+    (managed/collect! (p/with-checkpoints owner {:exclusive? true}))
     (assert (= #{} (stores/view-change changes :records :before read-doc)))
     (assert (= #{"approved"} (stores/view-change changes :records :after read-doc)))
+    (when (= :managed-twopset (p/system-type owner))
+      (assert (= #{"retired"} (stores/view-change changes :records :after #(into #{} (:removals %))))))
+    (when (#{:managed-orset :managed-ormap} (p/system-type owner))
+      (assert (= [2 1]
+                 (stores/view-change changes :records :after
+                                     (fn [v] (mapv #(count (into #{} (% v))) [:adds :removals]))))))
     (when (= moment "after")
       (assert (= #{"approved"} (stores/view-in root :records read-doc))))
     (close! holder)
     (close! root)
     (assert (empty? (stores/leftovers store)))
-    (prn {:halt moment :status status :observations observations :cleanup :complete})))
+    (prn {:type (p/system-type owner) :halt moment :status status :observations observations :cleanup :complete})))
 
-(defn -main [phase dir moment]
+(defn -main [phase dir moment kind]
   (assert (#{"before" "after"} moment))
   (let [base (.getCanonicalPath (io/file dir))
         journal (io/file base "plan.edn")
         path (str base "/fresh")
         id (io/file base "epoch.edn")
         _ (when (= phase "write") (spit id (pr-str (random-uuid))))
-        epoch (edn/read-string (slurp id))]
-    (with-open [owner ((if (= phase "write") mg/create! mg/reopen!) path epoch)]
+        epoch (edn/read-string (slurp id))
+        [create reopen] (case kind
+                          "gset" [mg/create! mg/reopen!]
+                          "twopset" [mt/create! mt/reopen!]
+                          "orset" [ms/create! ms/reopen!]
+                          "ormap" [mm/create! mm/reopen!])]
+    (with-open [owner ((if (= phase "write") create reopen) path epoch)]
       (let [store (y/world-store owner {:exclusive? true})
             root (sp/world)]
         (stores/register! root :records store)

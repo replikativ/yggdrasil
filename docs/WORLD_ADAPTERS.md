@@ -18,6 +18,8 @@ The table below this one keeps the baseline observations and remaining tests.
 | Geschichte | JVM. Whole Datahike database including staged and dirty files, same identity and handles as Datahike | Tested with Geschichte 0.1.107. Same restrictions as Datahike. |
 | GSet, TwoPSet, ORSet, ORMap | JVM. Immutable DAG commits, reader values and private writer atoms. Tested on memory and local file stores with shared and standalone collection. | `{:exclusive? true}` and committed canonical head. See [storage and behavior restrictions](WORLD_VERSIONS.md#local-durable-checkpoint-contract). Canonical history is retained permanently. |
 | Managed GSet | JVM. Dedicated local file store, private GSet writer atoms and conditional publication | Explicit [managed factory and recovery contract](WORLD_VERSIONS.md#managed-gset-publication). Requires Konserve 0.9.428 and an exclusive host. |
+| Managed TwoPSet | JVM. Dedicated local file store with two permanent grow-only halves | [Managed TwoPSet contract](WORLD_VERSIONS.md#managed-twopset-publication). Same storage restrictions as managed GSet. |
+| Managed ORSet and plain ORMap | JVM. Dedicated local file store with observed removal and default UUID tags | [Managed observed-remove contract](WORLD_VERSIONS.md#managed-observed-remove-stores). Same storage restrictions as managed GSet. |
 | ConflictFreeSystem | JVM and CLJS. Persistent values with synchronous callbacks. Shared JVM laws exercise an LWW register | Explicit `{:ephemeral true}`. Each opening creates an independent fixed base and process-local history. Use immutable payloads and pure joins. No restart recovery. |
 
 Datahike stores all branch names in a single registry. The JVM checkpoint
@@ -249,18 +251,22 @@ status and the exact head, protects the payload before removing old holds,
 then closes everything. This tests process interruption. Power loss and
 host journal durability need separate qualification.
 
-## Managed GSet checks
+## Managed set checks
 
 Run the optional file tests with the released Konserve profile. They replay
 the installation model, the shared private writer contract, damage injection
 and competing publishers.
 
 ```sh
-clojure -M:test:world-versions:oracle:managed-gset -d integration/managed-gset -n yggdrasil.convergent.managed-gset-test
+clojure -M:test:world-versions:oracle:managed-gset -d integration/managed-gset \
+  -n yggdrasil.convergent.managed-gset-test \
+  -n yggdrasil.convergent.managed-twopset-test \
+  -n yggdrasil.convergent.managed-observed-test
 ```
 
-Run `bash integration/spindel-gset/run.sh` for a separate restart check
-with Spindel 0.3.244. It terminates a disposable JVM on each side of the
+Run `bash integration/spindel-gset/run.sh gset` to check restart with
+Spindel 0.3.244. Repeat with `twopset`, `orset` and `ormap` as the final
+argument. The harness terminates a disposable JVM on each side of the
 canonical directory update. A new JVM recovers the plan, verifies the
 exact head and pending or included outcome, transfers protection, removes
 the old session and checks both values after collection.
