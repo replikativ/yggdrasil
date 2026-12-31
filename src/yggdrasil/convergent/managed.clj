@@ -9,7 +9,7 @@
             [yggdrasil.convergent.checkpoints :as cp]
             [yggdrasil.convergent.durable :as d]
             [yggdrasil.convergent.managed.file :as file]
-            [yggdrasil.convergent.managed.reachability :as reach]
+            [yggdrasil.history :as reach]
             [yggdrasil.protocols :as p])
   (:import [java.io Closeable]
            [java.util.concurrent CompletableFuture]
@@ -171,7 +171,7 @@
     [(first parents) (update state :payload #(payload! owner id root %))]))
 
 (defn- refresh [owner roots]
-  (reach/move reach/empty-index {} roots (partial discover owner)))
+  (reach/move (assoc reach/empty-index :payload #{}) {} roots (partial discover owner)))
 
 (defn- invalidate-on-write! [store verified]
   ;; The owner writes immutable content and one revision-fenced directory.
@@ -198,7 +198,7 @@
              next-roots (transition roots (:parents checked))]
          (when-not (= roots next-roots)
            (let [draft (cond-> (reach/move checked roots next-roots (partial discover owner))
-                         tag-index (update :tags merge tag-index))]
+                         tag-index (update :entries merge tag-index))]
              ;; On a lost reply the old index must never authorize the next
              ;; transition. A concurrent invalidation must also win over us.
              (try
@@ -254,7 +254,7 @@
       (when tag-of
         ;; The base may be cold after recovery. Seed it once, so forks from
         ;; the same base also share the persistent tag set.
-        (let [seen (or (get-in @verified [:tags base])
+        (let [seen (or (get-in @verified [:entries base])
                        (observed! tag-of #{} (:adds original) (:removals original) (:adds original)))]
           [seen (observed! tag-of seen (:adds delta) (:removals delta) (:adds value))])))))
 

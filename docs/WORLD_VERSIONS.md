@@ -4,6 +4,47 @@ Opt-in extension to the [consistency model](CONSISTENCY.md). These are admission
 requirements for a new use of an adapter. The [audit](WORLD_ADAPTERS.md) records
 the gaps. No existing capability flag implies admission.
 
+## Shared history index for adapters
+
+JVM adapters with immutable, single-parent versions can use
+[`yggdrasil.history`](../src/yggdrasil/history.clj). Supply a map of slot
+names to non-nil version IDs, including any permanent seed. Distinct slots
+may name the same ID. A version has at most one parent and its ancestry
+must be acyclic. A fork introduces a child. A merge with multiple parents
+requires another traversal.
+
+```clojure
+(require '[yggdrasil.history :as history])
+
+(defn discover [index id]
+  (let [parents {:seed nil :edit :seed}]
+    (when-not (contains? parents id)
+      (throw (ex-info "Unknown version" {:id id})))
+    [(parents id) index]))
+
+(def initial {:main :seed})
+(def reviewed {:main :seed :review :edit})
+(def opened (history/move history/empty-index {} initial discover))
+(def draft (history/move opened initial reviewed discover))
+;; (:refs draft) => {:seed 2 :edit 1}
+```
+
+The invariant is one incoming reference per slot plus one per **distinct
+live child**. The parent map and counts describe exactly the union of the
+named histories. The [formal model](../formal/README.md#incremental-reachability-in-a-single-parent-history)
+checks the local zero-crossing laws. Each transition examines the two slot
+maps, then follows only newly reachable and newly unreachable paths. A
+release evicts optional metadata at `[:entries id]` on the last reference.
+
+The adapter must validate each newly discovered record and its payload
+before returning its parent. It must authorize new roots independently,
+guard the directory revision, and discard a draft if installation fails
+or the result is uncertain. Rebuild from the durable roots on open or loss
+of exclusive ownership. Keep payload presence checks and collection
+separate. Auxiliary fields on the index are carried forward unchanged
+unless updated by the adapter. They never grant permission to adopt or
+delete a version.
+
 ## Yggdrasil 0.5 protocol design
 
 The public operations live in `yggdrasil.protocols`. Requiring an adapter
