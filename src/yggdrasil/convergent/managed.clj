@@ -197,6 +197,19 @@
                             (empty? (:removed (pss/diff a b))))))
                    fields))))
 
+(defn- validate-observed! [tag-of {:keys [adds removals]}]
+  ;; A tag identifies one immutable addition, including after removal.
+  ;; Reject malformed deltas or an incomplete, out-of-order removal.
+  (let [by-tag (reduce (fn [seen entry]
+                         (let [tag (tag-of entry)]
+                           (when (or (nil? tag) (contains? seen tag))
+                             (throw (p/incomplete :tag "Invalid or reused addition tag" {})))
+                           (assoc seen tag entry)))
+                       {} adds)]
+    (doseq [entry removals]
+      (when-not (and (vector? entry) (= entry (get by-tag (tag-of entry))))
+        (throw (p/incomplete :unobserved "A tombstone requires its original addition" {}))))))
+
 (defn- write! [{:keys [active] :as owner} slot base f]
   (locking active
     (reserve! owner slot base)
@@ -210,6 +223,9 @@
               value @writer]
           (when-not (preserves-state? (:fields owner) original value)
             (throw (p/incomplete :non-monotone "Preserve all additions and tombstones" {})))
+          (when-let [tag-of (:tag-of owner)]
+            (when-not (identical? original value)
+              (validate-observed! tag-of value)))
           (let [id (cp/capture! original value)]
             (change! owner nil
                      (fn [roots _]
@@ -279,18 +295,19 @@
 (defn attach!
   "Admit a fixed catalog layout. The marker and epoch are checked on every
    access, even when the current commit is still the shared empty base."
-  [path epoch create? {:keys [layout fields factory] :as spec}]
+  [path epoch create? {:keys [layout fields factory comparator behavior] :or {comparator compare} :as spec}]
   (file/attach!
    path epoch create?
    (fn [{:keys [kv-store storage store-config path directory] :as backend}]
      (let [template (factory (merge {:id (str epoch) :branch :main :config {}
                                      :storage storage :kv-store kv-store :store-config store-config
-                                     :comparator compare}
-                                    (into {} (map (fn [field] [field (d/empty-set storage compare)]) fields))))
+                                     :comparator comparator}
+                                    (into {} (map (fn [field] [field (d/empty-set storage comparator)]) fields))))
            owner (map->ManagedSet
                   (merge spec
                          {:path path :epoch epoch :key [layout path epoch]
-                          :store kv-store :backend backend :schema [layout epoch path directory]
+                          :store kv-store :backend backend
+                          :schema (cond-> [layout epoch path directory] behavior (conj behavior))
                           :system (d/isolate template) :cell cell :active (atom #{})
                           :lifecycle (ReentrantReadWriteLock.)}))]
        (when create? (initialize! owner))

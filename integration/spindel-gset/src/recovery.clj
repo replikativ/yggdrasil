@@ -6,6 +6,10 @@
             [org.replikativ.spindel.stores :as stores]
             [org.replikativ.spindel.stores.yggdrasil :as y]
             [yggdrasil.convergent.managed-gset :as mg]
+            [yggdrasil.convergent.managed-ormap :as mm]
+            [yggdrasil.convergent.managed-orset :as ms]
+            [yggdrasil.convergent.ormap :as m]
+            [yggdrasil.convergent.orset :as o]
             [yggdrasil.convergent.managed :as managed]
             [yggdrasil.convergent.managed-twopset :as mt]
             [yggdrasil.convergent.twopset :as t]
@@ -18,12 +22,19 @@
 (defn- read-doc [v]
   (case (p/system-type v)
     :gset (g/elements v)
-    :2p-set (t/elements v)))
+    :2p-set (t/elements v)
+    :orset (o/elements v)
+    :ormap (into #{} (map :status) (m/get v {:id :record}))))
 
 (defn- commit-doc! [w]
   (case (p/system-type @w)
     :gset (swap! w g/conj "approved")
-    :2p-set (swap! w #(-> % (t/disj "retired") (t/conj "retired") (t/conj "approved"))))
+    :2p-set (swap! w #(-> % (t/disj "retired") (t/conj "retired") (t/conj "approved")))
+    :orset (swap! w #(-> % (o/conj "approved") (o/disj "approved") (o/conj "approved")))
+    :ormap (swap! w #(-> %
+                         (m/assoc {:id :record} {:status "approved"})
+                         (m/dissoc {:id :record})
+                         (m/assoc {:id :record} {:status "approved"}))))
   :ok)
 
 (defn- publish-and-halt! [root journal moment]
@@ -67,6 +78,10 @@
     (assert (= #{"approved"} (stores/view-change changes :records :after read-doc)))
     (when (= :managed-twopset (p/system-type owner))
       (assert (= #{"retired"} (stores/view-change changes :records :after #(into #{} (:removals %))))))
+    (when (#{:managed-orset :managed-ormap} (p/system-type owner))
+      (assert (= [2 1]
+                 (stores/view-change changes :records :after
+                                     (fn [v] (mapv #(count (into #{} (% v))) [:adds :removals]))))))
     (when (= moment "after")
       (assert (= #{"approved"} (stores/view-in root :records read-doc))))
     (close! holder)
@@ -84,7 +99,9 @@
         epoch (edn/read-string (slurp id))
         [create reopen] (case kind
                           "gset" [mg/create! mg/reopen!]
-                          "twopset" [mt/create! mt/reopen!])]
+                          "twopset" [mt/create! mt/reopen!]
+                          "orset" [ms/create! ms/reopen!]
+                          "ormap" [mm/create! mm/reopen!])]
     (with-open [owner ((if (= phase "write") create reopen) path epoch)]
       (let [store (y/world-store owner {:exclusive? true})
             root (sp/world)]

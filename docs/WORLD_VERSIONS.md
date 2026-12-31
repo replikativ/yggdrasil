@@ -208,6 +208,31 @@ private write based on the target. Copying just the visible elements loses
 tombstones. The new commit descends from the target. Publication checks
 the exact expected target commit. A retained sibling stays independent.
 
+### Managed observed-remove stores
+
+`yggdrasil.convergent.managed-orset` and
+`yggdrasil.convergent.managed-ormap` use the same creation, lease,
+checkpoint, publication and collection contract as the managed sets.
+Each has its own format and fixed behavior recorded at enrollment.
+Use ORSet's default fresh UUID tags and mutually comparable elements.
+Use plain multi-value ORMap with its native key hashes and UUID strings.
+Keys and values must round-trip through Konserve with stable equality.
+Custom tag functions, comparators and merging folds remain outside this scope.
+
+A removal tombstones the tags observed at that point. A fresh concurrent
+tag survives the union, even for the same element or key. Repeated ORMap
+associations accumulate live values. Remove observed values first if an
+edit should replace them. Prepare on the reviewed target with
+`yggdrasil.convergent/-join` of full same-store values inside the callback.
+Preserve both physical sets. Reconstructing from visible values loses tags.
+
+Use synchronous native additions and observed removals. Each new candidate
+must have well-formed unique tags and retain every tombstoned addition.
+Partial deltas awaiting out-of-order additions cannot be installed. Validation
+indexes the candidate's additions by tag and checks its removals before
+capture. It takes linear time and space in the number of retained entries,
+in addition to the common verification cost.
+
 ### Retention and lifecycle
 
 Durable checkpoint admission requires a protected manifest for the payload

@@ -111,3 +111,14 @@ The [managed TwoPSet tests](../integration/managed-gset/yggdrasil/convergent/man
 compare both stored fields and visible membership for all 16 combinations
 of two one-element states. They also exercise accepted and stale decisions
 on the native store. See the [test command](../docs/WORLD_ADAPTERS.md#managed-set-checks).
+
+## Observed removal and concurrent additions
+
+The [two-tag model](src/yggdrasil/observed.clj) applies the TwoPSet law
+to each tag separately. Both replicas saw the first tag. The peer adds
+a second tag that the target has never observed. Retiring the first tag
+keeps the second visible until it too is retired. The [executable tests](../integration/managed-gset/yggdrasil/convergent/managed_observed_test.clj)
+replay the cases with real ORSet and plain ORMap histories, including
+equal map keys and values that carry different UUIDs. The model assumes
+fresh unique tags. It addresses membership and leaves storage failure and
+serialization to the adapter tests.
