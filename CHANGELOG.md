@@ -5,6 +5,12 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ## [Unreleased] (0.5.x)
 
+### Adapter history
+
+- Added [`yggdrasil.history`](docs/WORLD_VERSIONS.md#shared-history-index-for-adapters)
+  for incremental retention of immutable single-parent versions on the JVM.
+  Managed CRDTs now use the same public implementation.
+
 ### Managed checkpoint verification
 
 - Managed GSet, TwoPSet, ORSet and ORMap now reuse verified history within

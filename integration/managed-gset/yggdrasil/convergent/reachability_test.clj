@@ -1,6 +1,6 @@
 (ns yggdrasil.convergent.reachability-test
   (:require [clojure.test :refer [deftest is]]
-            [yggdrasil.convergent.managed.reachability :as reach]
+            [yggdrasil.history :as reach]
             [yggdrasil.reachability :as model]))
 
 (defn- closure [parents roots]
@@ -58,3 +58,20 @@
       (is (= (model/add-link (at-parent start) aliases) (at-parent next)))
       (is (= (model/drop-link (at-parent next) aliases) (at-parent final)))
       (is (= start final)))))
+
+(deftest checked-drafts
+  (let [parents {false nil :child false :cycle :loop :loop :cycle}
+        discover (fn [s id] [(parents id) (assoc-in s [:entries id] :verified)])
+        roots {:seed false :alias false}
+        held (reach/move reach/empty-index {} roots discover)
+        move #(reach/move held roots % discover)]
+    (is (= {false 2} (:refs held)))
+    (is (= {false :verified :child :verified} (:entries (move {:only :child}))))
+    (is (= reach/empty-index (move {})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cyclic" (move {:bad :cycle})))
+    (is (thrown? clojure.lang.ExceptionInfo (move {:bad nil})))
+    (is (thrown? clojure.lang.ExceptionInfo (reach/move held {} {} discover)))
+    (is (thrown? clojure.lang.ExceptionInfo (reach/move held roots {:next :child} (constantly nil))))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (reach/move held roots {:next :child} (fn [s _] [nil (assoc s :refs {})]))))
+    (is (= held (move roots)))))
