@@ -5,6 +5,12 @@ All notable changes to yggdrasil are documented here. The format is based on
 
 ## [Unreleased] (0.5.x)
 
+### IPFS collection reports
+
+- Report removed DAG-JSON candidates under their original snapshot IDs
+  when Kubo names the corresponding raw blocks in `repo gc` output.
+  Existing recursive pin requirements still apply.
+
 ### Adapter history
 
 - Added [`yggdrasil.history`](docs/WORLD_VERSIONS.md#shared-history-index-for-adapters)

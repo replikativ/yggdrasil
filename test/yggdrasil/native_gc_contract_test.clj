@@ -65,6 +65,8 @@
                   ipfs/ipfs (fn [op action & args]
                               (case [op action]
                                 ["pin" "ls"] {:out "head\nheld\n"}
+                                ["cid" "format"] (do (is (= "old\n" (last args)))
+                                                     {:out "bafkqaaa\n"})
                                 ["repo" "gc"] (do (swap! runs inc) {:out "removed old\n"})))]
       (is (thrown? clojure.lang.ExceptionInfo (p/gc-sweep! sys #{"unprotected"} targets)))
       (is (zero? @runs))
