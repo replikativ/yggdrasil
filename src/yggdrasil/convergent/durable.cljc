@@ -165,6 +165,13 @@
 
 (defn default-tag [_] (random-uuid))
 
+(defn ^:no-doc compare-ormap-entries
+  "Keep the existing vector order. Independently decoded copies of the
+   same entry may contain equal keys or values that do not implement
+   Comparable. Recognize duplicate entries before ordering them."
+  [a b]
+  (if (= a b) 0 (compare a b)))
+
 (defn mem-store-config
   "A fresh in-memory konserve store-config — the default backing when a CRDT is
    constructed WITHOUT an explicit `:store-config`/`:kv-store`. The 'memory'

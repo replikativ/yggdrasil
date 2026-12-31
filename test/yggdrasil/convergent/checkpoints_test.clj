@@ -1,6 +1,8 @@
 (ns yggdrasil.convergent.checkpoints-test
   (:require [clojure.test :refer [deftest is]]
             [konserve.gc :as kgc]
+            [org.replikativ.persistent-sorted-set :as pss]
+            [yggdrasil.convergent :as c]
             [yggdrasil.composite :as composite]
             [yggdrasil.convergent.durable :as d]
             [yggdrasil.convergent.fence :as fence]
@@ -11,6 +13,7 @@
             [yggdrasil.fn-registry :as fr]
             [yggdrasil.kbridge :as kb]
             [yggdrasil.protocols :as p]
+            [yggdrasil.storage :as storage]
             [yggdrasil.test-async :refer [file-cfg]]))
 
 (defn- scope [s] (p/with-checkpoints s {:exclusive? true}))
@@ -251,3 +254,46 @@
     (is (= 4 (p/with-checkpoint reopened b #(m/get % :c))))
     (is (= ::p/unsupported (error #(scope (m/ormap "alias" {:store-config cfg})))))
     (p/release! reopened ["forecast"])))
+
+(deftest reloaded-ormap-entries-can-be-joined-and-diffed
+  (doseq [[key value] [[:config {:speed 3}] [{:id 4} :value]]]
+    (let [cfg (file-cfg)
+          ;; Write with the old vector order, then open with defaults.
+          legacy (fn [a b] (compare a b))
+          old (p/commit! (m/assoc (m/ormap "map" {:store-config cfg :comparator legacy}) key value))
+          _ (is (identical? legacy (:comparator old)))
+          _ (is (= ::p/unsupported (error #(scope old))))
+          _ (storage/close! (:kv-store old) cfg)
+          open #(scope (m/ormap "map" {:store-config cfg}))
+          s (open)
+          a (p/checkpoint-id s)
+          [b] (p/write-at! s "revision" a #(do (swap! % m/assoc :extra 42) nil))]
+      (storage/close! (:kv-store s) cfg)
+      (let [r (open)]
+        (try
+          (is (= a (p/checkpoint-id r)))
+          (p/with-checkpoint
+            r a
+            (fn [before]
+              (p/with-checkpoint
+                r b
+                (fn [after]
+                  (let [x (first (:adds before))
+                        y (first (filter #{x} (:adds after)))
+                        delta (pss/diff (:adds before) (:adds after))
+                        joined (c/-join before after {:sync? true :flush? false})]
+                    (is (= x y))
+                    (is (not (identical? x y)))
+                    (is (= 0 ((:comparator before) x y)))
+                    (is (= [[:extra 42]] (mapv #(subvec % 2) (:added delta))))
+                    (is (empty? (:removed delta)))
+                    (is (= #{value} (m/get joined key)))
+                    (is (= #{42} (m/get joined :extra))))))))
+          (finally (storage/close! (:kv-store r) cfg)))))))
+
+(deftest ormap-preserves-comparable-numeric-order
+  (let [cmp (:comparator (m/ormap "numeric" {:comparator compare}))
+        numbers [(byte -2) (int 1) 1N 1.0M (float 1.0) -0.0 0.0 1/2 2.5]
+        entries (mapv (fn [n] ["key" "id" :k n]) numbers)]
+    (doseq [x entries y entries]
+      (is (= (compare x y) (cmp x y))))))

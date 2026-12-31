@@ -85,3 +85,15 @@
           re (<? (om/ormap "m" {:store-config sc} {:sync? sync?}))]
       (is (= #{:p} (<? (om/keys re))) "removal persisted across reopen")
       (is (= #{1} (<? (om/get re :p)))))))
+
+(deftest-async replay-a-reloaded-map-entry
+  (let [cfg (file-cfg)
+        m (<? (om/ormap "replay" {:store-config cfg} {:sync? sync?}))
+        written (<? (om/assoc m :settings {:mode :walking}))
+        reopened (<? (om/ormap "replay" {:store-config cfg} {:sync? sync?}))
+        replayed (<? (om/apply-delta reopened (c/delta-of written)))
+        cmp (:comparator replayed)
+        entries [["a" "1" :k 1] ["a" "2" :k 2] ["b" "1" :k 1]]]
+    (is (= #{{:mode :walking}} (<? (om/get replayed :settings))))
+    (is (every? (fn [[x y]] (= (compare x y) (cmp x y)))
+                (for [x entries y entries] [x y])))))

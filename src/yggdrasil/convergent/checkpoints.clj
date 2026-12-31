@@ -45,7 +45,9 @@
     (when-not (and (= {:exclusive? true} options) location (:locks kv-store)
                    (not (::d/overlay kv-store)) (keyword? branch)
                    (not= (:branches-key config) d/directory-key)
-                   (identical? compare comparator)
+                   (or (identical? compare comparator)
+                       (and (#{:ormap :merging-ormap} (p/system-type system))
+                            (identical? d/compare-ormap-entries comparator)))
                    (every? fr/resolve-fn (vals behavior))
                    (or (nil? (:merge-fn system)) (:merge-fn-id config))
                    (or (nil? (:tag-fn system)) (:tag-fn-id config)
@@ -98,7 +100,7 @@
              (let [address (get stored k)
                    current (get head k)]
                (when-not (if address
-                           (= address (d/head-address current (:storage system) compare opts))
+                           (= address (d/head-address current (:storage system) (:comparator system) opts))
                            (nil? current))
                  (throw (p/incomplete :dirty "Commit the current CRDT payload before capture" {})))))
            (change! config
@@ -113,7 +115,7 @@
   (let [head (resolve-head config id)
         private (d/isolate (c/clear-delta (merge system head)))]
     (reduce (fn [value k]
-              (assoc value k (d/restore-fused compare (get head k) (:storage private) opts)))
+              (assoc value k (d/restore-fused (:comparator private) (get head k) (:storage private) opts)))
             private fields)))
 
 (defn with-checkpoint [config id f]
