@@ -1,0 +1,7 @@
+{:paths ["src"]
+ :deps {org.replikativ/yggdrasil {:local/root "../.."}
+        org.replikativ/spindel {:mvn/version "0.3.244"}}
+ :aliases {:probe {:override-deps {org.replikativ/konserve {:mvn/version "0.9.428"}
+                                   org.replikativ/partial-cps {:mvn/version "0.1.82"}}
+                   :jvm-opts ["-Xmx600m" "-XX:ActiveProcessorCount=2"]
+                   :main-opts ["-m" "recovery"]}}}

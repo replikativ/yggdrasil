@@ -47,6 +47,11 @@
    :extra-deps {org.replikativ/datahike {:mvn/version "0.8.2080"}
                 org.replikativ/geschichte {:mvn/version "0.1.107"}}}
 
+  ;; Dedicated file-store tests use Konserve's exclusive staging recovery.
+  :managed-gset
+  {:extra-paths ["integration/managed-gset"]
+   :override-deps {org.replikativ/konserve {:mvn/version "0.9.428"}}}
+
   :guarded-writer
   {:jvm-opts ["-Dyggdrasil.test.guarded-writer=true"]
    :override-deps {org.replikativ/datahike {:mvn/version "0.8.2083"}}}

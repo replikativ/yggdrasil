@@ -111,6 +111,87 @@ overlap, even when reusing old unmarked nodes. Contention fails with a
 retryable busy error. The canonical anchor persists across releases, so
 registration opts that branch into permanent historical retention.
 
+### Managed GSet publication
+
+Use a **new dedicated store** for a publishable GSet. Ordinary durable sets
+keep their existing checkpoint and private write capabilities. There is no
+in-place conversion. This opt-in requires the JVM, Konserve 0.9.428 with
+its default local file backend, and a host that excludes other writers,
+maintenance, directory replacement and direct store access. Reserve a fresh
+UUID and an absolute path under an existing parent in host recovery state.
+
+```clojure
+(require '[yggdrasil.convergent.managed-gset :as managed]
+         '[yggdrasil.convergent.gset :as g]
+         '[yggdrasil.protocols :as p])
+
+(with-open [owner (managed/create! path epoch)]
+  (let [s (p/with-checkpoints owner {:exclusive? true})
+        a (p/checkpoint-id s)
+        [b] (p/write-at! s "review" a #(do (swap! % g/conj :item) nil))]
+    ;; Persist the decision, including epoch, path, name, a and b, before dispatch.
+    (p/publish! s a b)
+    ;; Record the outcome before relinquishing protection.
+    (p/release! s ["review"])))
+```
+
+Use synchronous GSet additions on the private writer atom. Supply mutually
+comparable, immutable Konserve values with stable ordering and encoding.
+The default comparator must agree with equality for these elements.
+Read with `(p/with-checkpoint s id g/elements)`. Keep the value, writer
+and all storage operations inside the callback. No branch operations,
+native commits, deletion, ordinary GC or storage handles belong in it.
+Prepare a union as explicit reviewed additions on the target. Publication
+itself accepts only an independently protected linear descendant of the
+exact current commit, including equality. Commit UUIDs identify snapshots
+and checkpoints in this scope.
+
+The revision-guarded checkpoint directory stores the incarnation, canonical
+commit and private holds together. The canonical commit anchors its whole
+history. Its immutable record binds the payload and parent. The ordinary
+branch cell and registry are format guards. No second mutable checkout
+requires repair. Reserve a fresh name before invoking a writer, then install
+its result under that name before replying. A failure can leave either hold.
+Keep the name through an uncertain outcome. After exclusive recovery using
+`(managed/reopen! path epoch)`, reconfigure the scope, reconcile inventory
+and check `(p/includes-checkpoint? s (p/checkpoint-id s) b)`. A sibling gives
+false. Missing history fails observation. Apply the host's recorded decision
+before retrying or releasing. A JVM and OS lease excludes a second cooperating
+owner. Never reuse an interrupted creation or restore a backup under the
+same identity.
+
+Use `(managed/collect! s)` for exclusive collection. Close and sweep refuse
+while callbacks run. On Konserve 0.9.428 collection serializes deletes and
+waits for completion under exclusion, including on interruption or dispatch
+failure. A failed sweep can have reclaimed some unreachable keys. Retry it
+under the same owner. Reopen, collection and each directory mutation verify
+the retained commits and reachable payload keys, including intermediate
+history. Checks assume immutable bytes and deduplicate shared keys within
+each traversal. No prior scan vouches for a later mutation. A directory
+rewrite scales with the number of holds. Verification time and temporary
+space scale with retained history and distinct payload nodes. Batch
+additions and releases. Use this mode for bounded histories on a local
+filesystem with file locks, atomic replacement and directory sync. Process
+termination tests do not establish power-loss behavior.
+
+The managed test counts graph verification reads on a linear chain of
+single-leaf versions. Each commit has a distinct payload. The empty base
+adds one commit record. A private write reserves its name and then captures
+a new commit, verifying once per transition. PSS diff skips shared subtrees
+when checking that the writer preserved prior elements.
+
+| Existing nonempty commits | One retain, release or publish | One new private write |
+|---|---|---|
+| 1 | 2 commits and 1 node | 5 commits and 3 nodes |
+| 8 | 9 commits and 8 nodes | 19 commits and 17 nodes |
+| 32 | 33 commits and 32 nodes | 67 commits and 65 nodes |
+
+These counts exclude directory and guard access, materialization, the
+writer callback and GC. Shared history, including multiple holds on the
+same tip, contributes each key once per verification.
+
+### Retention and lifecycle
+
 Durable checkpoint admission requires a protected manifest for the payload
 and lineage, with collection tests for standalone and composite stores.
 Ordinary snapshot reads or branches alone do not establish admission.
